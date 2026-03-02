@@ -1,0 +1,2457 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Battle Sandbox - Campaign Core</title>
+    <style>
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        background: #12100c;
+        font-family: "Trebuchet MS", Verdana, sans-serif;
+      }
+
+      #game {
+        width: 100%;
+        height: 100%;
+      }
+    </style>
+    <script src="https://cdn.jsdelivr.net/npm/phaser@3.90.0/dist/phaser.min.js"></script>
+  </head>
+  <body>
+    <div id="game"></div>
+
+    <script>
+      const SAVE_VERSION = 1;
+      const STORAGE_KEY = "battle_campaign_save_v1";
+
+      const TYPE_BASE = {
+        spearman: { maxHp: 24, atk: 6, def: 4, speed: 30, cooldown: 430, fleeTick: 0.0014, fleeHit: 0.012, preHitFlee: 0.0000012 },
+        berserker: { maxHp: 22, atk: 8, def: 2, speed: 34, cooldown: 360, fleeTick: 0.0009, fleeHit: 0.009, preHitFlee: 0.0000008 },
+        archer: { maxHp: 19, atk: 5, def: 2, speed: 31, cooldown: 500, fleeTick: 0.0022, fleeHit: 0.018, preHitFlee: 0.000002 },
+        shieldwall: { maxHp: 28, atk: 4, def: 6, speed: 25, cooldown: 520, fleeTick: 0.0007, fleeHit: 0.007, preHitFlee: 0.0000006 },
+      };
+
+      const TYPE_WEIGHTS = { spearman: 0.33, shieldwall: 0.22, berserker: 0.24, archer: 0.21 };
+
+      const SCENARIOS = [
+        {
+          id: "lindisfarne_793",
+          name: "Lindisfarne Raid",
+          year: 793,
+          playerDeploy: 170,
+          enemyDeploy: 185,
+          territoryReward: 1,
+          enemyWeights: { spearman: 0.4, shieldwall: 0.28, berserker: 0.12, archer: 0.2 },
+        },
+        {
+          id: "stirling_bridge_1297",
+          name: "Stirling Bridge",
+          year: 1297,
+          playerDeploy: 160,
+          enemyDeploy: 200,
+          territoryReward: 2,
+          enemyWeights: { spearman: 0.42, shieldwall: 0.24, berserker: 0.14, archer: 0.2 },
+        },
+        {
+          id: "coastal_reavers_820",
+          name: "Coastal Reavers",
+          year: 820,
+          playerDeploy: 180,
+          enemyDeploy: 180,
+          territoryReward: 1,
+          enemyWeights: { spearman: 0.25, shieldwall: 0.2, berserker: 0.32, archer: 0.23 },
+        },
+      ];
+
+      const NAMES = {
+        viking: ["Harald", "Bjorn", "Ivar", "Leif", "Ulf", "Sigrid", "Astrid", "Ragna", "Einar", "Rolf"],
+        anglo: ["Aethelred", "Osric", "Edgar", "Wulfric", "Eadric", "Alfred", "Godric", "Cuthbert", "Leofric", "Dunstan"],
+      };
+
+      const LAST = ["Ironside", "Wolfborn", "Stormhand", "Oakshield", "Ravensson", "Greycloak", "Stonehelm", "Ashcloak", "Redwind", "Frostbeard"];
+
+      function deepClone(v) {
+        if (typeof structuredClone === "function") return structuredClone(v);
+        return JSON.parse(JSON.stringify(v));
+      }
+
+      function clamp(v, lo, hi) {
+        return Math.max(lo, Math.min(hi, v));
+      }
+
+      let randomSource = Math.random;
+
+      function setRandomSource(fn) {
+        randomSource = typeof fn === "function" ? fn : Math.random;
+      }
+
+      function rand() {
+        return randomSource();
+      }
+
+      function normalizeSeed(seed) {
+        const value = String(seed || "").trim();
+        if (value.length > 0) return value;
+        return `seed-${Date.now().toString(36)}`;
+      }
+
+      function randomSeed() {
+        return `seed-${Date.now().toString(36)}-${Math.floor(Math.random() * 1000000000).toString(36)}`;
+      }
+
+      function createSeededRandom(seedText) {
+        const seed = normalizeSeed(seedText);
+        let h = 2166136261 >>> 0;
+        for (let i = 0; i < seed.length; i += 1) {
+          h ^= seed.charCodeAt(i);
+          h = Math.imul(h, 16777619);
+        }
+        let state = h >>> 0;
+        return () => {
+          state = (state + 0x6d2b79f5) >>> 0;
+          let t = Math.imul(state ^ (state >>> 15), 1 | state);
+          t ^= t + Math.imul(t ^ (t >>> 7), 61 | t);
+          return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+        };
+      }
+
+      function randInt(lo, hi) {
+        return Math.floor(rand() * (hi - lo + 1)) + lo;
+      }
+
+      function randFloat(lo, hi) {
+        return lo + rand() * (hi - lo);
+      }
+
+      function choice(list) {
+        return list[randInt(0, list.length - 1)];
+      }
+
+      function unique(list) {
+        return Array.from(new Set(list.filter((x) => typeof x === "string")));
+      }
+
+      function rankForLevel(level) {
+        if (level >= 10) return "Legend";
+        if (level >= 7) return "Champion";
+        if (level >= 4) return "Veteran";
+        return "Recruit";
+      }
+
+      function weightedType(weights) {
+        const entries = Object.entries(weights);
+        const total = entries.reduce((sum, x) => sum + x[1], 0);
+        const roll = rand() * total;
+        let acc = 0;
+        for (let i = 0; i < entries.length; i += 1) {
+          acc += entries[i][1];
+          if (roll <= acc) return entries[i][0];
+        }
+        return "spearman";
+      }
+
+      function normalizeNemesisScores(raw) {
+        if (!raw || typeof raw !== "object") return {};
+        const out = {};
+        for (const [k, v] of Object.entries(raw)) {
+          if (typeof k !== "string") continue;
+          if (!Number.isFinite(v)) continue;
+          const score = Math.max(0, Math.floor(v));
+          if (score > 0) out[k] = score;
+        }
+        return out;
+      }
+
+      function mergeNemesisScores(a, b) {
+        const out = { ...normalizeNemesisScores(a) };
+        const right = normalizeNemesisScores(b);
+        for (const [k, v] of Object.entries(right)) {
+          out[k] = Math.max(out[k] || 0, v);
+        }
+        return out;
+      }
+
+      function addNemesisScore(unit, rivalId, delta) {
+        if (!unit || typeof rivalId !== "string" || rivalId.length === 0) return;
+        if (!unit.nemesisScores || typeof unit.nemesisScores !== "object") unit.nemesisScores = {};
+        const prev = Number.isFinite(unit.nemesisScores[rivalId]) ? unit.nemesisScores[rivalId] : 0;
+        unit.nemesisScores[rivalId] = Math.max(0, Math.floor(prev + delta));
+      }
+
+      function refreshNemesis(unit) {
+        if (!unit) return;
+        const scores = normalizeNemesisScores(unit.nemesisScores);
+        unit.nemesisScores = scores;
+        let bestId = null;
+        let bestScore = 0;
+        for (const [rid, score] of Object.entries(scores)) {
+          if (score > bestScore) {
+            bestScore = score;
+            bestId = rid;
+          }
+        }
+        unit.nemesisId = bestScore >= 4 ? bestId : null;
+      }
+
+      function makeId(state) {
+        const id = `unit_${String(state.nextUnitId).padStart(5, "0")}`;
+        state.nextUnitId += 1;
+        return id;
+      }
+
+      function makeName(faction) {
+        const first = choice(faction === "viking" ? NAMES.viking : NAMES.anglo);
+        return `${first} ${choice(LAST)}`;
+      }
+
+      function createSoldier(state, faction, level, weights) {
+        const type = weightedType(weights || TYPE_WEIGHTS);
+        const base = TYPE_BASE[type];
+        const maxHp = Math.max(8, base.maxHp + randInt(-2, 2) + (level - 1) * 2);
+        const atk = Math.max(1, base.atk + randInt(-1, 1) + Math.floor((level - 1) * 0.5));
+        const def = Math.max(0, base.def + randInt(-1, 1) + Math.floor((level - 1) * 0.35));
+
+        return {
+          id: makeId(state),
+          name: makeName(faction),
+          epithet: "",
+          faction,
+          type,
+          level,
+          xp: 0,
+          xpToNext: Math.floor(60 + (level - 1) * 36),
+          hp: maxHp,
+          maxHp,
+          atk,
+          def,
+          kills: 0,
+          battles: 0,
+          medals: [],
+          rank: rankForLevel(level),
+          rivalIds: [],
+          nemesisId: null,
+          nemesisScores: {},
+          status: "active",
+          battleHistory: [],
+        };
+      }
+
+      function normalizeSoldier(soldier) {
+        const type = TYPE_BASE[soldier.type] ? soldier.type : "spearman";
+        const base = TYPE_BASE[type];
+        const level = Number.isFinite(soldier.level) ? soldier.level : 1;
+        const maxHp = Math.max(6, Number.isFinite(soldier.maxHp) ? soldier.maxHp : base.maxHp);
+
+        return {
+          id: soldier.id,
+          name: soldier.name || "Unnamed",
+          epithet: soldier.epithet || "",
+          faction: soldier.faction || "viking",
+          type,
+          level,
+          xp: Number.isFinite(soldier.xp) ? soldier.xp : 0,
+          xpToNext: Number.isFinite(soldier.xpToNext) ? soldier.xpToNext : Math.floor(60 + (level - 1) * 36),
+          hp: clamp(Number.isFinite(soldier.hp) ? soldier.hp : maxHp, 0, maxHp),
+          maxHp,
+          atk: Math.max(1, Number.isFinite(soldier.atk) ? soldier.atk : base.atk),
+          def: Math.max(0, Number.isFinite(soldier.def) ? soldier.def : base.def),
+          kills: Math.max(0, Number.isFinite(soldier.kills) ? soldier.kills : 0),
+          battles: Math.max(0, Number.isFinite(soldier.battles) ? soldier.battles : 0),
+          medals: Array.isArray(soldier.medals) ? unique(soldier.medals) : [],
+          rank: soldier.rank || rankForLevel(level),
+          rivalIds: Array.isArray(soldier.rivalIds) ? unique(soldier.rivalIds) : [],
+          nemesisId: typeof soldier.nemesisId === "string" ? soldier.nemesisId : null,
+          nemesisScores: normalizeNemesisScores(soldier.nemesisScores),
+          status: "active",
+          battleHistory: Array.isArray(soldier.battleHistory) ? soldier.battleHistory : [],
+        };
+      }
+
+      function defaultCampaign() {
+        const state = {
+          version: SAVE_VERSION,
+          day: 1,
+          battleNumber: 1,
+          scenarioIndex: 0,
+          spawnFormation: "line",
+          territories: 3,
+          nextUnitId: 1,
+          deterministicMode: true,
+          currentSeed: randomSeed(),
+          playerRoster: [],
+          enemyRoster: [],
+          hallOfFame: [],
+          saga: ["Day 1: The warband gathers."],
+          lastReport: null,
+        };
+
+        for (let i = 0; i < 220; i += 1) state.playerRoster.push(createSoldier(state, "viking", randInt(1, 2), TYPE_WEIGHTS));
+        for (let i = 0; i < 250; i += 1) state.enemyRoster.push(createSoldier(state, "anglo", randInt(1, 3), TYPE_WEIGHTS));
+
+        return state;
+      }
+
+      function normalizeCampaign(raw) {
+        if (!raw || typeof raw !== "object") return defaultCampaign();
+        const state = {
+          version: SAVE_VERSION,
+          day: Number.isFinite(raw.day) ? raw.day : 1,
+          battleNumber: Number.isFinite(raw.battleNumber) ? raw.battleNumber : 1,
+          scenarioIndex: Number.isFinite(raw.scenarioIndex) ? raw.scenarioIndex % SCENARIOS.length : 0,
+          spawnFormation: raw.spawnFormation === "staggered" ? "staggered" : "line",
+          territories: clamp(Number.isFinite(raw.territories) ? raw.territories : 3, 1, 12),
+          nextUnitId: Number.isFinite(raw.nextUnitId) ? raw.nextUnitId : 1,
+          deterministicMode: raw.deterministicMode !== false,
+          currentSeed: normalizeSeed(raw.currentSeed || randomSeed()),
+          playerRoster: Array.isArray(raw.playerRoster) ? raw.playerRoster.map(normalizeSoldier) : [],
+          enemyRoster: Array.isArray(raw.enemyRoster) ? raw.enemyRoster.map(normalizeSoldier) : [],
+          hallOfFame: Array.isArray(raw.hallOfFame) ? raw.hallOfFame : [],
+          saga: Array.isArray(raw.saga) ? raw.saga : [],
+          lastReport: raw.lastReport || null,
+        };
+
+        let maxId = 0;
+        for (const s of state.playerRoster.concat(state.enemyRoster)) {
+          const m = (s.id || "").match(/unit_(\d+)/);
+          if (m) maxId = Math.max(maxId, Number(m[1]));
+        }
+        state.nextUnitId = Math.max(state.nextUnitId, maxId + 1);
+        if (state.playerRoster.length === 0 || state.enemyRoster.length === 0) return defaultCampaign();
+        if (state.saga.length === 0) state.saga.push(`Day ${state.day}: The warband regroups.`);
+        if (!state.currentSeed) state.currentSeed = randomSeed();
+        for (const s of state.playerRoster.concat(state.enemyRoster)) refreshNemesis(s);
+        return state;
+      }
+
+      function loadCampaign() {
+        try {
+          const raw = localStorage.getItem(STORAGE_KEY);
+          if (!raw) return defaultCampaign();
+          const parsed = JSON.parse(raw);
+          return normalizeCampaign(parsed);
+        } catch (_err) {
+          return defaultCampaign();
+        }
+      }
+
+      function saveCampaign(state) {
+        try {
+          localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+        } catch (_err) {
+          // storage can fail in restricted contexts
+        }
+      }
+
+      function restAndRecruit(state) {
+        let recovered = 0;
+        for (const s of state.playerRoster) {
+          const heal = Math.max(1, Math.floor(s.maxHp * 0.35));
+          const before = s.hp;
+          s.hp = Math.min(s.maxHp, s.hp + heal);
+          recovered += s.hp - before;
+        }
+
+        const recruits = 4 + state.territories * 2;
+        for (let i = 0; i < recruits; i += 1) {
+          state.playerRoster.push(createSoldier(state, "viking", 1, TYPE_WEIGHTS));
+        }
+
+        return { recovered, recruits };
+      }
+
+      function ensureEnemyReserve(state, scenario) {
+        const reserve = scenario.enemyDeploy + 45;
+        if (state.enemyRoster.length >= reserve) return;
+        const need = reserve - state.enemyRoster.length;
+        for (let i = 0; i < need; i += 1) {
+          state.enemyRoster.push(createSoldier(state, "anglo", randInt(1, 2), scenario.enemyWeights || TYPE_WEIGHTS));
+        }
+      }
+
+      function ensurePlayerReserve(state, scenario) {
+        const reserve = scenario.playerDeploy + 35;
+        if (state.playerRoster.length >= reserve) return;
+        const need = reserve - state.playerRoster.length;
+        for (let i = 0; i < need; i += 1) {
+          state.playerRoster.push(createSoldier(state, "viking", 1, TYPE_WEIGHTS));
+        }
+      }
+      function pickArmy(roster, count) {
+        const available = deepClone(roster.filter((s) => s.hp > 0));
+        available.sort((a, b) => b.level - a.level || b.hp / b.maxHp - a.hp / a.maxHp || b.kills - a.kills);
+        return available.slice(0, count);
+      }
+
+      function mergeRoster(roster, participants, battleId, scenarioId) {
+        const map = new Map();
+        for (const p of participants) map.set(p.id, p);
+
+        const out = [];
+        for (const soldier of roster) {
+          const result = map.get(soldier.id);
+          if (!result) {
+            out.push(soldier);
+            continue;
+          }
+          if (result.status === "dead") continue;
+
+          const merged = {
+            ...soldier,
+            name: result.name,
+            type: result.type,
+            level: result.level,
+            xp: result.xp,
+            xpToNext: result.xpToNext,
+            hp: clamp(result.hp, 1, result.maxHp),
+            maxHp: result.maxHp,
+            atk: result.atk,
+            def: result.def,
+            kills: result.kills,
+            battles: result.battles,
+            medals: unique((soldier.medals || []).concat(result.medals || [])),
+            rank: result.rank,
+            rivalIds: unique((soldier.rivalIds || []).concat(result.rivalIds || [])),
+            nemesisId: result.nemesisId || soldier.nemesisId || null,
+            nemesisScores: mergeNemesisScores(soldier.nemesisScores, result.nemesisScores),
+            status: "active",
+            battleHistory: (soldier.battleHistory || []).concat([
+              {
+                battleId,
+                scenarioId,
+                result: result.status,
+                kills: result.battleKills,
+                xpGained: result.battleXp,
+              },
+            ]),
+          };
+
+          if (result.status === "fled") merged.hp = Math.min(merged.hp, Math.max(1, Math.floor(merged.maxHp * 0.45)));
+          refreshNemesis(merged);
+          out.push(merged);
+        }
+
+        return out;
+      }
+
+      function updateHallOfFame(state, report) {
+        const table = new Map((state.hallOfFame || []).map((x) => [x.id, x]));
+        for (const p of report.participants.filter((x) => x.side === "player")) {
+          table.set(p.id, {
+            id: p.id,
+            name: p.name,
+            kills: p.kills,
+            level: p.level,
+            rank: p.rank,
+            battles: p.battles,
+            status: p.status,
+          });
+        }
+
+        state.hallOfFame = Array.from(table.values())
+          .sort((a, b) => b.kills - a.kills || b.level - a.level || b.battles - a.battles)
+          .slice(0, 10);
+      }
+
+      function applyBattleToCampaign(state, report) {
+        const player = report.participants.filter((p) => p.side === "player");
+        const enemy = report.participants.filter((p) => p.side === "enemy");
+
+        state.playerRoster = mergeRoster(state.playerRoster, player, report.battleId, report.scenarioId);
+        state.enemyRoster = mergeRoster(state.enemyRoster, enemy, report.battleId, report.scenarioId);
+
+        if (report.winnerSide === "player") state.territories = clamp(state.territories + report.territoryReward, 1, 12);
+        if (report.winnerSide === "enemy") state.territories = clamp(state.territories - 1, 1, 12);
+
+        const top = report.top[0];
+        const hero = top ? `${top.name} claimed ${top.battleKills} kills.` : "No hero rose above the line.";
+        const nemesisNote = report.nemesisDuel ? ` Nemesis clash: ${report.nemesisDuel}.` : "";
+        state.saga.push(
+          `Day ${report.day}: ${report.scenarioName} (${report.scenarioYear}) ended with ${report.winnerSide} victory. ` +
+            `Losses P/E ${report.casualties.player}/${report.casualties.enemy}. ${hero}${nemesisNote}`
+        );
+        if (state.saga.length > 40) state.saga.splice(0, state.saga.length - 40);
+
+        state.lastReport = report;
+        state.day += 1;
+        state.battleNumber += 1;
+        updateHallOfFame(state, report);
+      }
+
+      let campaignState = loadCampaign();
+      saveCampaign(campaignState);
+      window.campaignState = campaignState;
+
+      const SCENE_OVERWORLD = "OverworldScene";
+      const SCENE_BATTLE = "BattleScene";
+      const SCENE_REPORT = "ReportScene";
+
+      class BattleScene extends Phaser.Scene {
+        constructor() {
+          super(SCENE_BATTLE);
+          this.worldWidth = 2400;
+          this.worldHeight = 1500;
+          this.unitSize = 6;
+          this.meleeRange = 8;
+          this.archerRange = 38;
+
+          this.simStepMs = 50;
+          this.accumMs = 0;
+          this.simClockMs = 0;
+          this.tick = 0;
+          this.gameSpeed = 1;
+          this.paused = false;
+          this.battleEnded = false;
+          this.reportReady = false;
+          this.battleStarted = false;
+          this.singleStepCount = 0;
+
+          this.unitIds = [];
+          this.logLines = [];
+          this.maxLogLines = 16;
+          this.trackedUnitId = null;
+          this.trackedLines = [];
+          this.maxTrackedLines = 8;
+          this.sidebarWidth = 0;
+          this.sidebarPadding = 12;
+          this.lastHudUpdate = 0;
+          this.firstBlood = false;
+          this.counts = this.emptyCounts();
+
+          this.formations = { red: "line", blue: "line" };
+          this.targetPressure = {};
+          this.targetPickTopN = 6;
+          this.targetNonEngagedCap = 3;
+          this.retargetMinMs = 320;
+          this.retargetMaxMs = 820;
+          this.targetLaneWeight = 22;
+          this.targetPressureWeight = 26000;
+          this.laneDriftStrength = 0.78;
+          this.laneDriftClamp = 28;
+
+          this.launchData = {};
+          this.preBattleCampaign = null;
+          this.scenarioIndex = 0;
+          this.seedTextValue = "";
+          this.deterministicMode = true;
+          this.chronicle = [];
+          this.nemesisDuelLine = null;
+        }
+
+        init(data) {
+          this.launchData = data || {};
+        }
+
+        create() {
+          this.units = {};
+          this.teamIndex = { red: [], blue: [] };
+          this.killEvents = [];
+          this.fledIds = [];
+          this.deadIds = [];
+
+          const requestedScenario = Number.isFinite(this.launchData.scenarioIndex) ? this.launchData.scenarioIndex : campaignState.scenarioIndex;
+          this.scenarioIndex = ((requestedScenario % SCENARIOS.length) + SCENARIOS.length) % SCENARIOS.length;
+          this.deterministicMode = this.launchData.deterministicMode !== undefined ? !!this.launchData.deterministicMode : campaignState.deterministicMode !== false;
+          const requestedSeed = this.launchData.seed || campaignState.currentSeed || randomSeed();
+          this.seedTextValue = this.deterministicMode ? normalizeSeed(requestedSeed) : randomSeed();
+          campaignState.currentSeed = this.seedTextValue;
+          campaignState.scenarioIndex = this.scenarioIndex;
+          campaignState.deterministicMode = this.deterministicMode;
+          saveCampaign(campaignState);
+
+          if (this.launchData.preBattleCampaign) {
+            this.preBattleCampaign = normalizeCampaign(deepClone(this.launchData.preBattleCampaign));
+          } else {
+            this.preBattleCampaign = normalizeCampaign(deepClone(campaignState));
+          }
+
+          setRandomSource(this.deterministicMode ? createSeededRandom(this.seedTextValue) : Math.random);
+
+          window.armyRegistry = this.units;
+          window.battleState = {
+            deadIds: this.deadIds,
+            fledIds: this.fledIds,
+            killEvents: this.killEvents,
+          };
+
+          this.setupBattlePlan();
+          this.createField();
+          this.createUi();
+          this.configureCamera();
+          this.configureKeys();
+          this.scale.off("resize", this.handleResize, this);
+          this.scale.on("resize", this.handleResize, this);
+          this.events.once(Phaser.Scenes.Events.SHUTDOWN, () => {
+            this.scale.off("resize", this.handleResize, this);
+            if (this.scrollClipGraphics) this.scrollClipGraphics.destroy();
+            if (this.trackerClipGraphics) this.trackerClipGraphics.destroy();
+            setRandomSource(Math.random);
+          });
+          this.spawnArmies();
+          this.flagRivals();
+
+          this.counts = this.collectCounts();
+          this.updateHud();
+
+          this.log(`Battle ${this.battleId} deployed. ${this.scenario.name} (${this.scenario.year}).`);
+          this.log("Press B to begin battle.");
+          this.log(`Deployment: top-vs-bottom broad front (${this.formations.red}).`);
+          this.log(`Formation: ${campaignState.spawnFormation || "line"} | Targeting: lane-locked nearest non-engaged.`);
+          this.log("Space pause, 1/2/3 speed, mouse wheel zoom, right-drag pan.");
+          this.log("Period while paused: single-step tick. R: retry seed. N: reseed + retry.");
+          this.log("Left-click any soldier to track stats and combat feed.");
+          this.noteChronicle("Battle deployed.");
+        }
+
+        setupBattlePlan() {
+          this.scenario = SCENARIOS[this.scenarioIndex];
+          const spawnFormation = campaignState.spawnFormation === "staggered" ? "staggered" : "line";
+          this.formations.red = spawnFormation;
+          this.formations.blue = spawnFormation;
+          ensurePlayerReserve(campaignState, this.scenario);
+          ensureEnemyReserve(campaignState, this.scenario);
+
+          this.playerArmy = pickArmy(campaignState.playerRoster, this.scenario.playerDeploy);
+          this.enemyArmy = pickArmy(campaignState.enemyRoster, this.scenario.enemyDeploy);
+
+          this.battleId = `battle_${String(campaignState.battleNumber).padStart(4, "0")}`;
+          this.day = campaignState.day;
+        }
+
+        createField() {
+          const g = this.add.graphics();
+          g.fillStyle(0x3f5b37, 1);
+          g.fillRect(0, 0, this.worldWidth, this.worldHeight);
+
+          g.lineStyle(1, 0x4d6f44, 0.35);
+          for (let x = 0; x <= this.worldWidth; x += 120) g.lineBetween(x, 0, x, this.worldHeight);
+          for (let y = 0; y <= this.worldHeight; y += 120) g.lineBetween(0, y, this.worldWidth, y);
+
+          g.lineStyle(4, 0x2a2a2a, 0.7);
+          g.strokeRect(0, 0, this.worldWidth, this.worldHeight);
+          this.fieldGraphics = g;
+        }
+
+        createUi() {
+          this.topBarHeight = 56;
+          this.bottomBarHeight = 52;
+          this.topBarBg = this.add.rectangle(0, 0, 10, 10, 0x090b10, 0.95).setOrigin(0, 0).setScrollFactor(0).setDepth(1000);
+          this.topBarDivider = this.add.rectangle(0, 0, 10, 2, 0x2d3949, 1).setOrigin(0, 0).setScrollFactor(0).setDepth(1001);
+          this.bottomBarBg = this.add.rectangle(0, 0, 10, 10, 0x090b10, 0.95).setOrigin(0, 0).setScrollFactor(0).setDepth(1000);
+          this.bottomBarDivider = this.add.rectangle(0, 0, 10, 2, 0x2d3949, 1).setOrigin(0, 0).setScrollFactor(0).setDepth(1001);
+
+          this.sidebarBg = this.add.rectangle(0, 0, 10, 10, 0x08090d, 0.94).setOrigin(0, 0).setScrollFactor(0).setDepth(1002);
+          this.sidebarBorder = this.add.rectangle(0, 0, 10, 10, 0x000000, 0).setOrigin(0, 0).setScrollFactor(0).setDepth(1003);
+          this.sidebarBorder.setStrokeStyle(2, 0x29313d, 1);
+          this.scrollPaneBg = this.add.rectangle(0, 0, 10, 10, 0x12161d, 0.86).setOrigin(0, 0).setScrollFactor(0).setDepth(1003);
+          this.trackerPaneBg = this.add.rectangle(0, 0, 10, 10, 0x12161d, 0.86).setOrigin(0, 0).setScrollFactor(0).setDepth(1003);
+          this.sidebarDivider = this.add.rectangle(0, 0, 10, 2, 0x3d4a5c, 1).setOrigin(0, 0).setScrollFactor(0).setDepth(1004);
+
+          this.scrollTitle = this.add
+            .text(0, 0, "Battle Scroll", {
+              fontSize: "16px",
+              color: "#f4dca4",
+              fontStyle: "bold",
+            })
+            .setScrollFactor(0)
+            .setDepth(1005);
+
+          this.trackerTitle = this.add
+            .text(0, 0, "Soldier Tracker", {
+              fontSize: "16px",
+              color: "#9fd2ff",
+              fontStyle: "bold",
+            })
+            .setScrollFactor(0)
+            .setDepth(1005);
+
+          this.hud = this.add
+            .text(0, 0, "", {
+              fontSize: "12px",
+              color: "#f8f4df",
+              lineSpacing: 2,
+            })
+            .setScrollFactor(0)
+            .setDepth(1005);
+
+          this.logText = this.add
+            .text(0, 0, "", {
+              fontSize: "12px",
+              color: "#f8f4df",
+              lineSpacing: 2,
+            })
+            .setScrollFactor(0)
+            .setDepth(1005);
+
+          this.scrollClipGraphics = this.make.graphics({ x: 0, y: 0, add: false });
+          this.scrollClipMask = this.scrollClipGraphics.createGeometryMask();
+          this.logText.setMask(this.scrollClipMask);
+
+          this.trackedText = this.add
+            .text(0, 0, "", {
+              fontSize: "12px",
+              color: "#d7e5f1",
+              lineSpacing: 2,
+            })
+            .setScrollFactor(0)
+            .setDepth(1005);
+
+          this.trackerClipGraphics = this.make.graphics({ x: 0, y: 0, add: false });
+          this.trackerClipMask = this.trackerClipGraphics.createGeometryMask();
+          this.trackedText.setMask(this.trackerClipMask);
+
+          this.commandText = this.add
+            .text(0, 0, "", {
+              fontSize: "12px",
+              color: "#f4dca4",
+              lineSpacing: 2,
+            })
+            .setScrollFactor(0)
+            .setDepth(1005);
+
+          this.reportPanel = this.add
+            .rectangle(0, 0, 10, 10, 0x0f0f16, 0.9)
+            .setScrollFactor(0)
+            .setDepth(2000)
+            .setVisible(false);
+
+          this.reportText = this.add
+            .text(0, 0, "", {
+              fontSize: "15px",
+              color: "#f3eac8",
+              lineSpacing: 5,
+            })
+            .setScrollFactor(0)
+            .setDepth(2001)
+            .setVisible(false);
+
+          this.startBanner = this.add
+            .text(0, 0, "Press B To Begin Battle", {
+              fontSize: "19px",
+              color: "#ffecac",
+              backgroundColor: "rgba(8, 8, 12, 0.55)",
+              padding: { x: 10, y: 6 },
+            })
+            .setOrigin(0.5, 0.5)
+            .setScrollFactor(0)
+            .setDepth(1500)
+            .setVisible(false);
+
+          this.selectionMarker = this.add
+            .circle(0, 0, 10, 0x000000, 0)
+            .setStrokeStyle(2, 0xffec93, 1)
+            .setDepth(9)
+            .setVisible(false);
+
+          this.uiObjects = [
+            this.topBarBg,
+            this.topBarDivider,
+            this.bottomBarBg,
+            this.bottomBarDivider,
+            this.sidebarBg,
+            this.sidebarBorder,
+            this.scrollPaneBg,
+            this.trackerPaneBg,
+            this.sidebarDivider,
+            this.scrollTitle,
+            this.trackerTitle,
+            this.hud,
+            this.logText,
+            this.trackedText,
+            this.commandText,
+            this.reportPanel,
+            this.reportText,
+            this.startBanner,
+          ];
+
+          this.layoutSidebar(this.scale.width, this.scale.height);
+          this.layoutReport(this.scale.width, this.scale.height);
+          this.updateTrackedPanel();
+        }
+
+        layoutSidebar(width, height) {
+          const pad = this.sidebarPadding;
+          const gap = 12;
+          const dynamicWidth = width < 1100 ? Math.floor(width * 0.28) : Math.floor(width * 0.24);
+          let sidebarWidth = clamp(dynamicWidth, 280, 430);
+          sidebarWidth = Math.min(sidebarWidth, Math.max(240, width - 280));
+          this.sidebarWidth = sidebarWidth;
+
+          this.topBarBg.setPosition(0, 0).setSize(width, this.topBarHeight);
+          this.topBarDivider.setPosition(0, this.topBarHeight - 2).setSize(width, 2);
+          this.bottomBarBg.setPosition(0, height - this.bottomBarHeight).setSize(width, this.bottomBarHeight);
+          this.bottomBarDivider.setPosition(0, height - this.bottomBarHeight).setSize(width, 2);
+
+          const sidebarY = this.topBarHeight;
+          const sidebarHeight = Math.max(120, height - this.topBarHeight - this.bottomBarHeight);
+          const contentX = pad;
+          const contentTop = sidebarY + pad;
+          const contentBottom = sidebarY + sidebarHeight - pad;
+          const contentWidth = this.sidebarWidth - pad * 2;
+          const contentHeight = Math.max(120, contentBottom - contentTop);
+          const splitY = contentTop + Math.floor(contentHeight * 0.58);
+
+          const trackerTop = contentTop;
+          const trackerHeight = Math.max(120, splitY - contentTop - gap * 0.5);
+          const scrollTop = splitY + gap * 0.5;
+          const scrollHeight = Math.max(120, contentBottom - scrollTop);
+
+          this.sidebarBg.setPosition(0, sidebarY).setSize(this.sidebarWidth, sidebarHeight);
+          this.sidebarBorder.setPosition(0, sidebarY).setSize(this.sidebarWidth, sidebarHeight);
+          this.scrollPaneBg.setPosition(contentX, scrollTop).setSize(contentWidth, scrollHeight);
+          this.trackerPaneBg.setPosition(contentX, trackerTop).setSize(contentWidth, trackerHeight);
+          this.sidebarDivider.setPosition(contentX, splitY).setSize(contentWidth, 2);
+
+          this.hud.setPosition(this.sidebarWidth + 12, 8);
+          this.hud.setWordWrapWidth(Math.max(140, width - this.sidebarWidth - 24), true);
+          this.commandText.setPosition(12, height - this.bottomBarHeight + 8);
+          this.commandText.setWordWrapWidth(Math.max(180, width - 24), true);
+
+          this.trackerTitle.setPosition(contentX + 10, trackerTop + 8);
+          this.trackedText.setPosition(contentX + 10, trackerTop + 34);
+          this.trackedText.setWordWrapWidth(contentWidth - 20, true);
+
+          this.scrollTitle.setPosition(contentX + 10, scrollTop + 8);
+          this.logText.setPosition(contentX + 10, scrollTop + 34);
+          this.logText.setWordWrapWidth(contentWidth - 20, true);
+
+          this.maxLogLines = clamp(Math.floor((scrollHeight - 48) / 16), 3, 12);
+          const trackedEventRoom = Math.floor((trackerHeight - 200) / 16);
+          this.maxTrackedLines = clamp(trackedEventRoom, 1, 6);
+
+          const clipPad = 8;
+          const scrollClipX = contentX + clipPad;
+          const scrollClipY = scrollTop + 32;
+          const scrollClipW = Math.max(20, contentWidth - clipPad * 2);
+          const scrollClipH = Math.max(20, scrollHeight - 40);
+          this.scrollClipGraphics.clear();
+          this.scrollClipGraphics.fillStyle(0xffffff, 1);
+          this.scrollClipGraphics.fillRect(scrollClipX, scrollClipY, scrollClipW, scrollClipH);
+
+          const trackerClipX = contentX + clipPad;
+          const trackerClipY = trackerTop + 32;
+          const trackerClipW = Math.max(20, contentWidth - clipPad * 2);
+          const trackerClipH = Math.max(20, trackerHeight - 40);
+          this.trackerClipGraphics.clear();
+          this.trackerClipGraphics.fillStyle(0xffffff, 1);
+          this.trackerClipGraphics.fillRect(trackerClipX, trackerClipY, trackerClipW, trackerClipH);
+
+          if (this.logLines.length > this.maxLogLines) this.logLines = this.logLines.slice(-this.maxLogLines);
+          if (this.trackedLines.length > this.maxTrackedLines) this.trackedLines = this.trackedLines.slice(-this.maxTrackedLines);
+          this.logText.setText(this.logLines.join("\n"));
+        }
+
+        layoutReport(width, height) {
+          const battleWidth = Math.max(260, width - this.sidebarWidth - 28);
+          const battleHeight = Math.max(180, height - this.topBarHeight - this.bottomBarHeight - 22);
+          const panelW = clamp(Math.floor(battleWidth * 0.88), 440, Math.floor(width * 0.9));
+          const panelH = clamp(Math.floor(battleHeight * 0.82), 260, Math.floor(height * 0.85));
+          const centerX = this.sidebarWidth + 14 + battleWidth * 0.5;
+          const centerY = this.topBarHeight + 10 + battleHeight * 0.5;
+
+          this.reportPanel.setPosition(centerX, centerY);
+          this.reportPanel.setSize(panelW, panelH);
+          this.reportText.setPosition(centerX - panelW * 0.48, centerY - panelH * 0.45);
+          this.reportText.setWordWrapWidth(panelW * 0.94, true);
+        }
+
+        applyCameraViewport() {
+          const worldCam = this.worldCamera || this.cameras.main;
+          const viewWidth = Math.max(120, this.scale.width - this.sidebarWidth);
+          const viewHeight = Math.max(120, this.scale.height - this.topBarHeight - this.bottomBarHeight);
+          worldCam.setViewport(this.sidebarWidth, this.topBarHeight, viewWidth, viewHeight);
+          if (this.uiCamera) this.uiCamera.setViewport(0, 0, this.scale.width, this.scale.height);
+        }
+
+        handleResize(gameSize) {
+          const width = gameSize.width || this.scale.width;
+          const height = gameSize.height || this.scale.height;
+          this.layoutSidebar(width, height);
+          this.layoutReport(width, height);
+          this.applyCameraViewport();
+          this.updateHud();
+          this.updateTrackedPanel();
+        }
+
+        isInBattlefieldScreenArea(pointer) {
+          const yMax = this.scale.height - this.bottomBarHeight;
+          return pointer.x >= this.sidebarWidth && pointer.y >= this.topBarHeight && pointer.y <= yMax;
+        }
+
+        pickUnitAtPointer(pointer) {
+          const cam = this.worldCamera || this.cameras.main;
+          const worldPoint = cam.getWorldPoint(pointer.x, pointer.y);
+          let best = null;
+          let bestDistSq = Number.POSITIVE_INFINITY;
+
+          for (const id of this.unitIds) {
+            const unit = this.units[id];
+            if (!unit || !unit.sprite) continue;
+            if (unit.status === "dead" || unit.status === "fled") continue;
+
+            const dx = unit.x - worldPoint.x;
+            const dy = unit.y - worldPoint.y;
+            const distSq = dx * dx + dy * dy;
+            const radius = Math.max(9, Math.max(unit.sprite.width, unit.sprite.height) + 6);
+            if (distSq > radius * radius) continue;
+            if (distSq < bestDistSq) {
+              best = unit;
+              bestDistSq = distSq;
+            }
+          }
+
+          return best;
+        }
+
+        configureCamera() {
+          const cam = this.cameras.main;
+          this.worldCamera = cam;
+
+          cam.setBounds(0, 0, this.worldWidth, this.worldHeight);
+          cam.setZoom(0.85);
+          cam.centerOn(this.worldWidth * 0.5, this.worldHeight * 0.5);
+
+          this.uiCamera = this.cameras.add(0, 0, this.scale.width, this.scale.height, false, "UICamera");
+          this.uiCamera.setScroll(0, 0);
+          this.uiCamera.setZoom(1);
+
+          if (this.uiObjects && this.uiObjects.length > 0) cam.ignore(this.uiObjects);
+          if (this.fieldGraphics) this.uiCamera.ignore(this.fieldGraphics);
+          if (this.selectionMarker) this.uiCamera.ignore(this.selectionMarker);
+
+          this.applyCameraViewport();
+
+          this.drag = { active: false, x: 0, y: 0 };
+          this.input.mouse.disableContextMenu();
+
+          this.input.on("wheel", (p, _go, _dx, dy) => {
+            if (!this.isInBattlefieldScreenArea(p)) return;
+            const step = dy > 0 ? -0.08 : 0.08;
+            cam.setZoom(clamp(cam.zoom + step, 0.25, 3.0));
+          });
+
+          this.input.on("pointerdown", (p) => {
+            if (!this.isInBattlefieldScreenArea(p)) return;
+            if (!p.rightButtonDown()) {
+              const picked = this.pickUnitAtPointer(p);
+              if (picked) this.setTrackedUnit(picked.id);
+              return;
+            }
+            this.drag.active = true;
+            this.drag.x = p.x;
+            this.drag.y = p.y;
+          });
+
+          this.input.on("pointerup", () => {
+            this.drag.active = false;
+          });
+
+          this.input.on("pointermove", (p) => {
+            if (!this.drag.active || !p.rightButtonDown()) return;
+            const dx = p.x - this.drag.x;
+            const dy = p.y - this.drag.y;
+            cam.scrollX -= dx / cam.zoom;
+            cam.scrollY -= dy / cam.zoom;
+            this.drag.x = p.x;
+            this.drag.y = p.y;
+          });
+        }
+
+        configureKeys() {
+          this.keys = this.input.keyboard.addKeys({
+            pause: Phaser.Input.Keyboard.KeyCodes.SPACE,
+            speed1: Phaser.Input.Keyboard.KeyCodes.ONE,
+            speed2: Phaser.Input.Keyboard.KeyCodes.TWO,
+            speed3: Phaser.Input.Keyboard.KeyCodes.THREE,
+            begin: Phaser.Input.Keyboard.KeyCodes.B,
+            step: Phaser.Input.Keyboard.KeyCodes.PERIOD,
+            retry: Phaser.Input.Keyboard.KeyCodes.R,
+            reseed: Phaser.Input.Keyboard.KeyCodes.N,
+            overworld: Phaser.Input.Keyboard.KeyCodes.M,
+          });
+        }
+        spawnArmies() {
+          this.spawnTeam("red", "player", this.worldWidth * 0.5, 180, this.playerArmy, this.formations.red);
+          this.spawnTeam("blue", "enemy", this.worldWidth * 0.5, this.worldHeight - 180, this.enemyArmy, this.formations.blue);
+        }
+
+        spawnTeam(team, side, centerX, centerY, army, formation) {
+          const color = team === "red" ? 0xd1495b : 0x4d8bc9;
+          const slots = this.makeFormationSlots(team, army.length, centerX, centerY, formation);
+
+          for (let i = 0; i < army.length; i += 1) {
+            const source = army[i];
+            const base = TYPE_BASE[source.type] || TYPE_BASE.spearman;
+            const slot = slots[i];
+            const x = slot.x + randInt(-3, 3);
+            const y = slot.y + randInt(-3, 3);
+            const deployHp = clamp(Math.max(source.hp, Math.floor(source.maxHp * 0.7)), 1, source.maxHp);
+
+            const token = this.add.rectangle(x, y, this.unitSize, this.unitSize, color);
+            token.setDepth(3);
+            if (this.uiCamera) this.uiCamera.ignore(token);
+
+            if (source.type === "shieldwall") {
+              token.width = 7;
+              token.height = 7;
+            }
+            if (source.type === "berserker") {
+              token.width = 5;
+              token.height = 5;
+            }
+            if (source.type === "archer") {
+              token.width = 6;
+              token.height = 4;
+              token.setStrokeStyle(1, 0xf6e8ba, 0.8);
+            }
+            if (source.rank === "Veteran") token.setStrokeStyle(1, 0xd0d0d0, 0.85);
+            if (source.rank === "Champion") token.setStrokeStyle(1, 0xffcc66, 1);
+            if (source.rank === "Legend") token.setStrokeStyle(1, 0xffffff, 1);
+
+            const unit = {
+              ...deepClone(source),
+              side,
+              team,
+              status: "active",
+              hp: deployHp,
+              x,
+              y,
+              speed: Math.max(8, base.speed + randFloat(-3, 2)),
+              attackCooldownMs: clamp(base.cooldown + randInt(-60, 45), 220, 650),
+              nextAttackAt: 0,
+              nextRetargetAt: 0,
+              targetId: null,
+              approachJitterX: randFloat(-2, 2),
+              approachJitterY: randFloat(-8, 8),
+              formAnchorX: slot.x,
+              formAnchorY: slot.y,
+              fleeAtHpPct: randFloat(0.12, 0.24),
+              fleeRollTick: base.fleeTick,
+              fleeRollHit: base.fleeHit,
+              preHitFleeRoll: base.preHitFlee,
+              hasBeenHit: false,
+              fleeDestination: null,
+              lastAttackerId: null,
+              damageDealt: 0,
+              damageTaken: 0,
+              lastDamageDealt: 0,
+              lastDamageTaken: 0,
+              lastDamageDealtAt: -1,
+              lastDamageTakenAt: -1,
+              lastDamageSourceId: null,
+              lastDamageTargetId: null,
+              battleKills: 0,
+              battleXp: 0,
+              sprite: token,
+            };
+
+            token.setInteractive({ useHandCursor: true });
+            token.on("pointerdown", (pointer) => {
+              if (pointer.rightButtonDown()) return;
+              this.setTrackedUnit(unit.id);
+            });
+
+            this.units[unit.id] = unit;
+            this.teamIndex[team].push(unit.id);
+            this.unitIds.push(unit.id);
+          }
+        }
+
+        makeFormationSlots(team, count, centerX, centerY, formation) {
+          if (formation === "staggered") return this.makeStaggeredSlots(team, count, centerX, centerY);
+          return this.makeLineSlots(team, count, centerX, centerY);
+        }
+
+        makeLineSlots(team, count, centerX, centerY) {
+          const direction = team === "red" ? 1 : -1;
+          const cols = Math.max(30, Math.ceil(Math.sqrt(count * 5.5)));
+          const rows = Math.ceil(count / cols);
+          const spacingX = 24;
+          const spacingY = 13;
+          const startX = centerX - ((cols - 1) * spacingX) / 2;
+          const slots = [];
+
+          for (let row = 0; row < rows; row += 1) {
+            const rowOffset = row % 2 === 0 ? 0 : spacingX * 0.5;
+            for (let col = 0; col < cols; col += 1) {
+              if (slots.length >= count) return slots;
+              const x = startX + col * spacingX + rowOffset;
+              const y = centerY + direction * row * spacingY;
+              slots.push({
+                x: clamp(x, 28, this.worldWidth - 28),
+                y: clamp(y, 40, this.worldHeight - 40),
+              });
+            }
+          }
+
+          return slots;
+        }
+
+        makeStaggeredSlots(team, count, centerX, centerY) {
+          const direction = team === "red" ? 1 : -1;
+          const cols = Math.max(28, Math.ceil(Math.sqrt(count * 4.8)));
+          const rows = Math.ceil(count / cols);
+          const spacingX = 25;
+          const spacingY = 14;
+          const startX = centerX - ((cols - 1) * spacingX) / 2;
+          const slots = [];
+
+          for (let row = 0; row < rows; row += 1) {
+            for (let col = 0; col < cols; col += 1) {
+              if (slots.length >= count) return slots;
+              const depthShift = col % 2 === 0 ? -2 : 2;
+              const x = startX + col * spacingX + depthShift;
+              const y = centerY + direction * (row * spacingY + (col % 3 === 0 ? 1.2 : 0));
+              slots.push({
+                x: clamp(x, 28, this.worldWidth - 28),
+                y: clamp(y, 40, this.worldHeight - 40),
+              });
+            }
+          }
+
+          return slots;
+        }
+
+        flagRivals() {
+          const redSet = new Set(this.teamIndex.red);
+          const blueSet = new Set(this.teamIndex.blue);
+          let rivalCount = 0;
+          let nemesisCount = 0;
+
+          for (const id of this.unitIds) {
+            const unit = this.units[id];
+            if (!unit || unit.status !== "active") continue;
+            const enemySet = unit.team === "red" ? blueSet : redSet;
+            const seen = (unit.rivalIds || []).some((rid) => enemySet.has(rid));
+            const nemesisOnField = unit.nemesisId && enemySet.has(unit.nemesisId);
+            if (!seen && !nemesisOnField) continue;
+
+            if (seen) rivalCount += 1;
+            if (nemesisOnField) nemesisCount += 1;
+            if (unit.sprite) {
+              if (nemesisOnField) unit.sprite.setStrokeStyle(2, 0xff7a7a, 1);
+              else unit.sprite.setStrokeStyle(1, 0xffdf77, 1);
+            }
+          }
+
+          if (rivalCount > 0) this.log(`Rival sightings: ${rivalCount} units found old enemies.`);
+          if (nemesisCount > 0) this.log(`Nemesis clashes brewing: ${nemesisCount} units spotted nemeses on field.`);
+        }
+
+        setTrackedUnit(unitId) {
+          const unit = this.units[unitId];
+          if (!unit) return;
+          if (this.trackedUnitId === unitId) return;
+
+          this.trackedUnitId = unitId;
+          this.trackedLines = [];
+          this.pushTrackedLine(`${this.formatBattleTime(this.simClockMs)} Tracking ${unit.name} (${unit.id}).`);
+          this.pushTrackedLine("Click another soldier to switch focus.");
+          this.updateTrackedMarker();
+          this.updateTrackedPanel();
+        }
+
+        formatBattleTime(ms) {
+          return `t+${(ms / 1000).toFixed(1)}s`;
+        }
+
+        pushTrackedLine(text) {
+          this.trackedLines.push(text);
+          if (this.trackedLines.length > this.maxTrackedLines) this.trackedLines.shift();
+        }
+
+        recordTrackedDamage(attacker, target, damage, mode, time) {
+          const stamp = this.formatBattleTime(time);
+          const hpLeft = `${clamp(Math.floor(target.hp), 0, target.maxHp)}/${target.maxHp}`;
+          if (this.trackedUnitId === attacker.id) {
+            this.pushTrackedLine(`${stamp} Dealt ${damage} ${mode} to ${target.name} (${hpLeft} hp).`);
+          }
+          if (this.trackedUnitId === target.id) {
+            this.pushTrackedLine(`${stamp} Took ${damage} ${mode} from ${attacker.name} (${hpLeft} hp).`);
+          }
+        }
+
+        updateTrackedMarker() {
+          if (!this.selectionMarker) return;
+          if (!this.trackedUnitId) {
+            this.selectionMarker.setVisible(false);
+            return;
+          }
+
+          const unit = this.units[this.trackedUnitId];
+          if (!unit || !unit.sprite || (unit.status !== "active" && unit.status !== "fleeing")) {
+            this.selectionMarker.setVisible(false);
+            return;
+          }
+
+          const radius = Math.max(8, Math.max(unit.sprite.width, unit.sprite.height) + 4);
+          this.selectionMarker.setRadius(radius);
+          this.selectionMarker.setPosition(unit.x, unit.y);
+          this.selectionMarker.setVisible(true);
+        }
+
+        updateTrackedPanel() {
+          if (!this.trackedText) return;
+
+          if (!this.trackedUnitId) {
+            this.trackedText.setText(
+              [
+                "No soldier selected.",
+                "Left-click any unit token on the battlefield",
+                "to follow that soldier in real time.",
+              ].join("\n")
+            );
+            return;
+          }
+
+          const unit = this.units[this.trackedUnitId];
+          if (!unit) {
+            this.trackedText.setText("Tracked soldier is unavailable.");
+            return;
+          }
+
+          const hp = `${clamp(Math.floor(unit.hp), 0, unit.maxHp)}/${unit.maxHp}`;
+          const target = unit.targetId && this.units[unit.targetId] ? this.units[unit.targetId].name : "none";
+          const lastFrom = unit.lastDamageSourceId && this.units[unit.lastDamageSourceId] ? this.units[unit.lastDamageSourceId].name : "none";
+          const lastTo = unit.lastDamageTargetId && this.units[unit.lastDamageTargetId] ? this.units[unit.lastDamageTargetId].name : "none";
+          const nemesisName = unit.nemesisId && this.units[unit.nemesisId] ? this.units[unit.nemesisId].name : unit.nemesisId || "none";
+          const lastDealt =
+            unit.lastDamageDealtAt >= 0
+              ? `${unit.lastDamageDealt} to ${lastTo} @ ${this.formatBattleTime(unit.lastDamageDealtAt)}`
+              : "none";
+          const lastTaken =
+            unit.lastDamageTakenAt >= 0
+              ? `${unit.lastDamageTaken} from ${lastFrom} @ ${this.formatBattleTime(unit.lastDamageTakenAt)}`
+              : "none";
+
+          const text = [
+            `${unit.name} [${unit.id}]`,
+            `${unit.side.toUpperCase()} ${unit.type} | ${unit.rank} L${unit.level}`,
+            `Status: ${unit.status} | HP ${hp}`,
+            `ATK ${unit.atk} DEF ${unit.def} SPD ${unit.speed.toFixed(1)}`,
+            `Kills: battle ${unit.battleKills} | career ${unit.kills}`,
+            `XP: +${unit.battleXp} this battle | ${unit.xp}/${unit.xpToNext}`,
+            `Target: ${target}`,
+            `Nemesis: ${nemesisName}`,
+            `Damage: dealt ${unit.damageDealt} | taken ${unit.damageTaken}`,
+            `Last dealt: ${lastDealt}`,
+            `Last taken: ${lastTaken}`,
+            "",
+            "Recent events:",
+            ...(this.trackedLines.length > 0 ? this.trackedLines : ["none yet"]),
+          ].join("\n");
+
+          this.trackedText.setText(text);
+        }
+
+        update(time, delta) {
+          this.handleKeys();
+
+          if (this.battleStarted && !this.paused && !this.battleEnded) {
+            this.accumMs += delta * this.gameSpeed;
+            while (this.accumMs >= this.simStepMs) {
+              this.simClockMs += this.simStepMs;
+              this.step(this.simClockMs, this.simStepMs);
+              this.accumMs -= this.simStepMs;
+            }
+          }
+
+          this.updateTrackedMarker();
+
+          if (time - this.lastHudUpdate > 120) {
+            this.updateHud();
+            this.lastHudUpdate = time;
+          }
+        }
+
+        noteChronicle(text, atMs) {
+          const stamp = this.formatBattleTime(Number.isFinite(atMs) ? atMs : this.simClockMs);
+          this.chronicle.push(`${stamp} ${text}`);
+          if (this.chronicle.length > 72) this.chronicle.shift();
+        }
+
+        retryBattle(seed, forceNewSeed) {
+          const restored = normalizeCampaign(deepClone(this.preBattleCampaign || campaignState));
+          restored.scenarioIndex = this.scenarioIndex;
+          restored.currentSeed = forceNewSeed ? randomSeed() : normalizeSeed(seed || this.seedTextValue);
+          restored.deterministicMode = this.deterministicMode;
+          campaignState = restored;
+          window.campaignState = campaignState;
+          saveCampaign(campaignState);
+          this.scene.start(SCENE_BATTLE, {
+            scenarioIndex: this.scenarioIndex,
+            seed: campaignState.currentSeed,
+            deterministicMode: this.deterministicMode,
+            preBattleCampaign: deepClone(campaignState),
+          });
+        }
+
+        stepSimulationOnce() {
+          if (!this.battleStarted || this.battleEnded) return;
+          this.simClockMs += this.simStepMs;
+          this.step(this.simClockMs, this.simStepMs);
+          this.singleStepCount += 1;
+          this.log(`Single-step ${this.singleStepCount}: tick ${this.tick}`);
+        }
+
+        handleKeys() {
+          if (!this.keys) return;
+
+          if (!this.battleStarted && Phaser.Input.Keyboard.JustDown(this.keys.begin)) {
+            this.battleStarted = true;
+            this.paused = false;
+            if (this.startBanner) this.startBanner.setVisible(false);
+            this.log("Battle commenced.");
+            this.noteChronicle("Battle commenced.");
+          }
+
+          if (this.battleStarted && !this.battleEnded && Phaser.Input.Keyboard.JustDown(this.keys.pause)) {
+            this.paused = !this.paused;
+            this.log(this.paused ? "Simulation paused." : "Simulation resumed.");
+          }
+
+          if (this.battleStarted && !this.battleEnded && Phaser.Input.Keyboard.JustDown(this.keys.speed1)) this.setSpeed(1);
+          if (this.battleStarted && !this.battleEnded && Phaser.Input.Keyboard.JustDown(this.keys.speed2)) this.setSpeed(2);
+          if (this.battleStarted && !this.battleEnded && Phaser.Input.Keyboard.JustDown(this.keys.speed3)) this.setSpeed(4);
+
+          if (this.battleStarted && this.paused && !this.battleEnded && Phaser.Input.Keyboard.JustDown(this.keys.step)) {
+            this.stepSimulationOnce();
+          }
+
+          if (Phaser.Input.Keyboard.JustDown(this.keys.retry)) {
+            this.retryBattle(this.seedTextValue, false);
+          }
+
+          if (Phaser.Input.Keyboard.JustDown(this.keys.reseed)) {
+            this.retryBattle(randomSeed(), true);
+          }
+
+          if (Phaser.Input.Keyboard.JustDown(this.keys.overworld)) {
+            campaignState.scenarioIndex = this.scenarioIndex;
+            saveCampaign(campaignState);
+            this.scene.start(SCENE_OVERWORLD, { selectedScenarioIndex: this.scenarioIndex });
+          }
+        }
+
+        setSpeed(speed) {
+          if (this.gameSpeed === speed) return;
+          this.gameSpeed = speed;
+          this.log(`Simulation speed set to ${speed}x.`);
+        }
+
+        step(time, stepMs) {
+          this.tick += 1;
+          this.rebuildTargetPressure();
+
+          if (this.tick % 2 === 0) {
+            this.simTeam("red", time, stepMs);
+            this.simTeam("blue", time, stepMs);
+          } else {
+            this.simTeam("blue", time, stepMs);
+            this.simTeam("red", time, stepMs);
+          }
+
+          this.counts = this.collectCounts();
+          this.checkBattleEnd(time);
+        }
+
+        rebuildTargetPressure() {
+          this.targetPressure = {};
+
+          for (const id of this.unitIds) {
+            const unit = this.units[id];
+            if (!unit || unit.status !== "active" || !unit.targetId) continue;
+
+            const target = this.units[unit.targetId];
+            if (!target || target.status !== "active" || target.team === unit.team) {
+              unit.targetId = null;
+              continue;
+            }
+
+            this.targetPressure[unit.targetId] = (this.targetPressure[unit.targetId] || 0) + 1;
+          }
+        }
+
+        simTeam(team, time, stepMs) {
+          const ids = this.teamIndex[team];
+          const enemyTeam = team === "red" ? "blue" : "red";
+          const enemyIds = this.teamIndex[enemyTeam];
+
+          for (const id of ids) {
+            const unit = this.units[id];
+            if (!unit) continue;
+            if (unit.status === "dead" || unit.status === "fled") continue;
+            if (unit.status === "fleeing") {
+              this.updateFleeing(unit, stepMs, time);
+              continue;
+            }
+            if (unit.status !== "active") continue;
+
+            if (this.shouldFlee(unit)) {
+              this.startFlee(unit, time, "panic");
+              continue;
+            }
+
+            const needsTarget = !unit.targetId || !this.isValidTarget(unit.targetId, enemyTeam);
+            const canRetarget = time >= unit.nextRetargetAt && this.shouldRetarget(unit, enemyTeam);
+            if (needsTarget || canRetarget) {
+              unit.targetId = this.pickTarget(unit, enemyIds, enemyTeam);
+              unit.nextRetargetAt = time + randInt(this.retargetMinMs, this.retargetMaxMs);
+              if (!unit.targetId) continue;
+            }
+
+            const target = this.units[unit.targetId];
+            if (!target || target.status !== "active") {
+              this.clearUnitTarget(unit);
+              continue;
+            }
+
+            const rawDx = target.x - unit.x;
+            const rawDy = target.y - unit.y;
+            const rawDist = Math.sqrt(rawDx * rawDx + rawDy * rawDy);
+            const canShoot = unit.type === "archer" && rawDist <= this.archerRange && rawDist > this.meleeRange;
+
+            if (canShoot && time >= unit.nextAttackAt) {
+              this.resolveRanged(unit, target, time);
+              unit.nextAttackAt = time + unit.attackCooldownMs;
+              continue;
+            }
+
+            if (rawDist > this.meleeRange) {
+              let moveDx = target.x + unit.approachJitterX - unit.x;
+              let moveDy = target.y + unit.approachJitterY - unit.y;
+
+              if (rawDist > this.meleeRange * 1.35) {
+                const laneError = unit.formAnchorX - unit.x;
+                moveDx += clamp(laneError, -this.laneDriftClamp, this.laneDriftClamp) * this.laneDriftStrength;
+              }
+
+              const moveDist = Math.sqrt(moveDx * moveDx + moveDy * moveDy) || 1;
+              const maxMove = (unit.speed * stepMs) / 1000;
+              const ratio = Math.min(1, maxMove / moveDist);
+              unit.x += moveDx * ratio;
+              unit.y += moveDy * ratio;
+              if (unit.sprite) {
+                unit.sprite.x = unit.x;
+                unit.sprite.y = unit.y;
+              }
+            } else if (time >= unit.nextAttackAt) {
+              this.resolveMelee(unit, target, time);
+              unit.nextAttackAt = time + unit.attackCooldownMs;
+            }
+          }
+        }
+
+        shouldRetarget(unit, enemyTeam) {
+          if (!unit.targetId) return true;
+          const target = this.units[unit.targetId];
+          if (!target || target.status !== "active" || target.team !== enemyTeam) return true;
+          if (unit.nemesisId && target.id === unit.nemesisId) return false;
+
+          const pressure = this.targetPressure[unit.targetId] || 0;
+          const laneDelta = Math.abs(target.x - unit.formAnchorX);
+          if (pressure <= this.targetNonEngagedCap && laneDelta < 70) return false;
+
+          const dx = target.x - unit.x;
+          const dy = target.y - unit.y;
+          const dist = Math.sqrt(dx * dx + dy * dy);
+          return dist > this.meleeRange * 1.75 || laneDelta > 95;
+        }
+
+        pickTarget(unit, enemyIds, enemyTeam) {
+          const currentTargetId = unit.targetId;
+          const nearest = this.nearestTargetCandidates(unit, enemyIds, this.targetPickTopN);
+          if (nearest.length === 0) return null;
+
+          let pool = nearest.filter((c) => c.pressure < this.targetNonEngagedCap);
+          if (pool.length === 0) pool = nearest;
+
+          const topPoolSize = Math.min(5, pool.length);
+          const chosen = pool[randInt(0, topPoolSize - 1)];
+          const nextTargetId = chosen.id;
+
+          if (currentTargetId !== nextTargetId) {
+            if (currentTargetId && this.targetPressure[currentTargetId]) {
+              this.targetPressure[currentTargetId] = Math.max(0, this.targetPressure[currentTargetId] - 1);
+            }
+            this.targetPressure[nextTargetId] = (this.targetPressure[nextTargetId] || 0) + 1;
+          }
+
+          if (!this.isValidTarget(nextTargetId, enemyTeam)) return null;
+          return nextTargetId;
+        }
+
+        nearestTargetCandidates(unit, enemyIds, maxCount) {
+          const nearest = [];
+
+          for (const id of enemyIds) {
+            const enemy = this.units[id];
+            if (!enemy || enemy.status !== "active") continue;
+
+            const dx = enemy.x - unit.x;
+            const dy = enemy.y - unit.y;
+            const distSq = dx * dx + dy * dy;
+            const laneDelta = Math.abs(enemy.x - unit.formAnchorX);
+            const pressure = this.targetPressure[enemy.id] || 0;
+            let score = distSq + laneDelta * laneDelta * this.targetLaneWeight + pressure * this.targetPressureWeight;
+            if (unit.nemesisId && enemy.id === unit.nemesisId) score *= 0.25;
+            const candidate = { id: enemy.id, distSq, pressure, score };
+
+            let inserted = false;
+            for (let i = 0; i < nearest.length; i += 1) {
+              if (score < nearest[i].score) {
+                nearest.splice(i, 0, candidate);
+                inserted = true;
+                break;
+              }
+            }
+
+            if (!inserted && nearest.length < maxCount) nearest.push(candidate);
+            if (nearest.length > maxCount) nearest.pop();
+          }
+
+          return nearest;
+        }
+
+        resolveMelee(attacker, target, time) {
+          let power = attacker.atk;
+          if (attacker.type === "berserker" && rand() < 0.2) power += 2;
+          if (attacker.type === "spearman" && target.type === "berserker") power += 1;
+          if (target.type === "shieldwall") power -= 1;
+          const damage = Math.max(1, power - target.def + randInt(0, 2));
+          this.applyDamage(attacker, target, damage, time, "melee");
+        }
+
+        resolveRanged(attacker, target, time) {
+          const effDef = Math.floor(target.def * 0.55);
+          const damage = Math.max(1, attacker.atk - 1 - effDef + randInt(0, 2));
+          this.applyDamage(attacker, target, damage, time, "ranged");
+        }
+
+        applyDamage(attacker, target, damage, time, mode) {
+          target.lastAttackerId = attacker.id;
+          target.hasBeenHit = true;
+          target.hp -= damage;
+
+          attacker.damageDealt += damage;
+          attacker.lastDamageDealt = damage;
+          attacker.lastDamageDealtAt = time;
+          attacker.lastDamageTargetId = target.id;
+
+          target.damageTaken += damage;
+          target.lastDamageTaken = damage;
+          target.lastDamageTakenAt = time;
+          target.lastDamageSourceId = attacker.id;
+
+          this.recordTrackedDamage(attacker, target, damage, mode, time);
+
+          if (target.hp > 0) {
+            if (this.shouldFleeAfterHit(target)) this.startFlee(target, time, mode === "ranged" ? "arrow-fire" : "wounded");
+            return;
+          }
+
+          this.killUnit(attacker, target, time, mode);
+          this.clearUnitTarget(attacker);
+        }
+        shouldFlee(unit) {
+          if (unit.hp <= 0) return false;
+          if (!unit.hasBeenHit) return rand() < (unit.preHitFleeRoll || 0);
+          if (unit.hp > unit.maxHp * unit.fleeAtHpPct) return false;
+          return rand() < unit.fleeRollTick;
+        }
+
+        shouldFleeAfterHit(unit) {
+          if (unit.hp <= 0) return false;
+          if (unit.hp > unit.maxHp * unit.fleeAtHpPct) return false;
+          return rand() < unit.fleeRollHit;
+        }
+
+        startFlee(unit, time, reason) {
+          if (unit.status !== "active") return;
+          unit.status = "fleeing";
+          this.clearUnitTarget(unit);
+          unit.fleeDestination = this.fleeDest(unit);
+          if (unit.sprite) unit.sprite.setAlpha(0.55);
+          if (unit.lastAttackerId) this.bindRivals(unit.id, unit.lastAttackerId);
+          if (rand() < 0.35) this.log(`${unit.id} broke and fled (${reason}).`);
+          unit.battleHistory.push({ at: time, event: "fleeing", reason });
+          this.noteChronicle(`${unit.name} began fleeing (${reason}).`, time);
+          if (this.trackedUnitId === unit.id) {
+            this.pushTrackedLine(`${this.formatBattleTime(time)} Status changed to fleeing (${reason}).`);
+          }
+        }
+
+        clearUnitTarget(unit) {
+          if (!unit || !unit.targetId) return;
+          if (this.targetPressure[unit.targetId]) {
+            this.targetPressure[unit.targetId] = Math.max(0, this.targetPressure[unit.targetId] - 1);
+          }
+          unit.targetId = null;
+        }
+
+        bindRivals(idA, idB) {
+          const a = this.units[idA];
+          const b = this.units[idB];
+          if (!a || !b) return;
+          a.rivalIds = unique((a.rivalIds || []).concat([idB]));
+          b.rivalIds = unique((b.rivalIds || []).concat([idA]));
+          addNemesisScore(a, idB, 1);
+          addNemesisScore(b, idA, 1);
+          refreshNemesis(a);
+          refreshNemesis(b);
+        }
+
+        fleeDest(unit) {
+          const margin = 45;
+          const jitter = 120;
+          const options = [
+            { d: unit.x, p: { x: -margin, y: unit.y + randInt(-jitter, jitter) } },
+            { d: this.worldWidth - unit.x, p: { x: this.worldWidth + margin, y: unit.y + randInt(-jitter, jitter) } },
+            { d: unit.y, p: { x: unit.x + randInt(-jitter, jitter), y: -margin } },
+            { d: this.worldHeight - unit.y, p: { x: unit.x + randInt(-jitter, jitter), y: this.worldHeight + margin } },
+          ];
+          options.sort((a, b) => a.d - b.d);
+          const best = options[0].p;
+          return { x: clamp(best.x, -margin, this.worldWidth + margin), y: clamp(best.y, -margin, this.worldHeight + margin) };
+        }
+
+        updateFleeing(unit, stepMs, time) {
+          if (!unit.fleeDestination) unit.fleeDestination = this.fleeDest(unit);
+          const dx = unit.fleeDestination.x - unit.x;
+          const dy = unit.fleeDestination.y - unit.y;
+          const dist = Math.sqrt(dx * dx + dy * dy);
+          const maxMove = ((unit.speed * 1.4) * stepMs) / 1000;
+
+          if (dist > 0) {
+            const ratio = Math.min(1, maxMove / dist);
+            unit.x += dx * ratio;
+            unit.y += dy * ratio;
+          }
+
+          if (unit.sprite) {
+            unit.sprite.x = unit.x;
+            unit.sprite.y = unit.y;
+          }
+
+          if (unit.x < -20 || unit.x > this.worldWidth + 20 || unit.y < -20 || unit.y > this.worldHeight + 20) {
+            this.markFled(unit, time);
+          }
+        }
+
+        markFled(unit, time) {
+          if (unit.status === "fled") return;
+          unit.status = "fled";
+          unit.battleHistory.push({ at: time, event: "fled" });
+          this.fledIds.push(unit.id);
+          if (unit.sprite) {
+            unit.sprite.destroy();
+            unit.sprite = null;
+          }
+          if (rand() < 0.45) this.log(`${unit.id} escaped the field.`);
+          this.noteChronicle(`${unit.name} fled beyond the field.`, time);
+          if (this.trackedUnitId === unit.id) {
+            this.pushTrackedLine(`${this.formatBattleTime(time)} Left the map and is now fled.`);
+          }
+        }
+
+        isValidTarget(id, enemyTeam) {
+          const t = this.units[id];
+          return !!t && t.team === enemyTeam && t.status === "active";
+        }
+
+        killUnit(attacker, target, time, mode) {
+          if (target.status === "dead") return;
+          this.bindRivals(attacker.id, target.id);
+          target.status = "dead";
+          target.hp = 0;
+          target.battleHistory.push({ at: time, event: "dead", by: attacker.id, mode });
+          this.deadIds.push(target.id);
+          if (target.sprite) {
+            target.sprite.destroy();
+            target.sprite = null;
+          }
+
+          attacker.kills += 1;
+          attacker.battleKills += 1;
+
+          let xp = this.xpGain(attacker, target);
+          if ((attacker.rivalIds || []).includes(target.id)) {
+            xp += 20;
+            attacker.medals = unique((attacker.medals || []).concat(["Vendetta Fulfilled"]));
+            this.log(`${attacker.name} fulfilled a vendetta against ${target.name}.`);
+          }
+          if (attacker.nemesisId && attacker.nemesisId === target.id) {
+            xp += 14;
+            attacker.medals = unique((attacker.medals || []).concat(["Nemesis Slayer"]));
+            this.log(`${attacker.name} struck down nemesis ${target.name}.`);
+            this.nemesisDuelLine = `${attacker.name} defeated nemesis ${target.name}`;
+          }
+
+          addNemesisScore(attacker, target.id, 3);
+          addNemesisScore(target, attacker.id, 2);
+          refreshNemesis(attacker);
+          refreshNemesis(target);
+
+          attacker.battleXp += xp;
+          const levels = this.applyXp(attacker, xp);
+
+          if (!this.firstBlood) {
+            this.firstBlood = true;
+            attacker.medals = unique((attacker.medals || []).concat(["First Blood"]));
+          }
+
+          this.killEvents.push({ at: time, attackerId: attacker.id, targetId: target.id, xp });
+          const suffix = levels > 0 ? ` [level ${attacker.level}]` : "";
+          this.log(`${attacker.name} slew ${target.name} (+${xp} xp)${suffix}`);
+          this.noteChronicle(`${attacker.name} killed ${target.name}${levels > 0 ? ` and reached level ${attacker.level}` : ""}.`, time);
+          if (this.trackedUnitId === attacker.id) {
+            this.pushTrackedLine(`${this.formatBattleTime(time)} Killed ${target.name} (+${xp} xp).`);
+            if (levels > 0) this.pushTrackedLine(`${this.formatBattleTime(time)} Promoted to level ${attacker.level}.`);
+          }
+          if (this.trackedUnitId === target.id) {
+            this.pushTrackedLine(`${this.formatBattleTime(time)} Killed by ${attacker.name} (${mode}).`);
+          }
+        }
+
+        xpGain(attacker, target) {
+          const base = 14 + target.level * 5;
+          const delta = clamp((target.level - attacker.level) * 6, -12, 30);
+          return Math.max(6, base + delta);
+        }
+
+        applyXp(unit, gain) {
+          unit.xp += gain;
+          let levels = 0;
+
+          while (unit.xp >= unit.xpToNext) {
+            unit.xp -= unit.xpToNext;
+            unit.level += 1;
+            levels += 1;
+            unit.maxHp += 2;
+            unit.hp = Math.min(unit.maxHp, unit.hp + 2);
+            unit.atk += 1;
+            if (unit.level % 2 === 0) unit.def += 1;
+            unit.xpToNext = Math.floor(unit.xpToNext * 1.3 + 15);
+
+            const rank = rankForLevel(unit.level);
+            if (rank !== unit.rank) {
+              unit.rank = rank;
+              this.log(`${unit.name} promoted to ${rank}.`);
+            }
+          }
+
+          return levels;
+        }
+
+        checkBattleEnd(time) {
+          if (this.battleEnded) return;
+
+          const red = this.counts.red.active;
+          const blue = this.counts.blue.active;
+          if (red > 0 && blue > 0) return;
+
+          this.battleEnded = true;
+          this.paused = true;
+
+          let winner = "draw";
+          if (red > blue) winner = "player";
+          if (blue > red) winner = "enemy";
+          if (winner === "draw") {
+            const redRem = this.counts.red.active + this.counts.red.fleeing;
+            const blueRem = this.counts.blue.active + this.counts.blue.fleeing;
+            if (redRem > blueRem) winner = "player";
+            if (blueRem > redRem) winner = "enemy";
+          }
+
+          this.log(`Battle ended. Winner: ${winner}.`);
+          this.noteChronicle(`Battle ended with ${winner} victory.`, time);
+          this.finalizeBattle(time, winner);
+        }
+
+        finalizeBattle(time, winner) {
+          if (this.reportReady) return;
+
+          for (const id of this.unitIds) {
+            const u = this.units[id];
+            if (!u) continue;
+            if ((u.status === "active" || u.status === "fled") && u.hp <= Math.floor(u.maxHp * 0.2)) {
+              u.medals = unique((u.medals || []).concat(["Survived Against Odds"]));
+            }
+          }
+
+          const report = this.makeReport(time, winner);
+          applyBattleToCampaign(campaignState, report);
+          saveCampaign(campaignState);
+          window.campaignState = campaignState;
+          this.report = report;
+
+          this.reportReady = true;
+          this.scene.start(SCENE_REPORT, {
+            report,
+            scenarioIndex: this.scenarioIndex,
+            seed: this.seedTextValue,
+            deterministicMode: this.deterministicMode,
+            preBattleCampaign: deepClone(this.preBattleCampaign),
+          });
+        }
+        makeReport(time, winner) {
+          const participants = [];
+          for (const id of this.unitIds) {
+            const u = this.units[id];
+            if (!u) continue;
+            participants.push({
+              id: u.id,
+              name: u.name,
+              side: u.side,
+              type: u.type,
+              level: u.level,
+              xp: u.xp,
+              xpToNext: u.xpToNext,
+              hp: clamp(Math.floor(u.hp), 0, u.maxHp),
+              maxHp: u.maxHp,
+              atk: u.atk,
+              def: u.def,
+              kills: u.kills,
+              battles: u.battles + 1,
+              medals: unique(u.medals || []),
+              rank: u.rank,
+              rivalIds: unique(u.rivalIds || []),
+              nemesisId: u.nemesisId || null,
+              nemesisScores: normalizeNemesisScores(u.nemesisScores),
+              status: u.status,
+              battleKills: u.battleKills,
+              battleXp: u.battleXp,
+            });
+          }
+
+          const casualties = {
+            player: participants.filter((p) => p.side === "player" && p.status === "dead").length,
+            enemy: participants.filter((p) => p.side === "enemy" && p.status === "dead").length,
+          };
+
+          const fled = {
+            player: participants.filter((p) => p.side === "player" && p.status === "fled").length,
+            enemy: participants.filter((p) => p.side === "enemy" && p.status === "fled").length,
+          };
+
+          const survivors = {
+            player: participants.filter((p) => p.side === "player" && p.status !== "dead").length,
+            enemy: participants.filter((p) => p.side === "enemy" && p.status !== "dead").length,
+          };
+
+          const top = deepClone(participants)
+            .sort((a, b) => b.battleKills - a.battleKills || b.battleXp - a.battleXp || b.level - a.level)
+            .slice(0, 6);
+
+          return {
+            battleId: this.battleId,
+            day: this.day,
+            endedAtMs: time,
+            scenarioId: this.scenario.id,
+            scenarioName: this.scenario.name,
+            scenarioYear: this.scenario.year,
+            territoryReward: this.scenario.territoryReward,
+            winnerSide: winner,
+            casualties,
+            fled,
+            survivors,
+            totalKills: this.killEvents.length,
+            participants,
+            top,
+            seed: this.seedTextValue,
+            deterministicMode: this.deterministicMode,
+            totalTicks: this.tick,
+            chronology: deepClone(this.chronicle.slice(-24)),
+            nemesisDuel: this.nemesisDuelLine,
+          };
+        }
+
+        showReport(report) {
+          const topLines = report.top.slice(0, 5).map((p, i) => `${i + 1}. ${p.name} (${p.type}) - ${p.battleKills} kills, +${p.battleXp} xp`);
+          const hall = campaignState.hallOfFame[0];
+
+          const text = [
+            `Battle Report: ${report.battleId}`,
+            `Day ${report.day} | ${report.scenarioName} (${report.scenarioYear}) | Winner: ${report.winnerSide}`,
+            `Casualties P/E: ${report.casualties.player}/${report.casualties.enemy}`,
+            `Fled P/E: ${report.fled.player}/${report.fled.enemy}`,
+            `Survivors P/E: ${report.survivors.player}/${report.survivors.enemy}`,
+            `Territories: ${campaignState.territories} | Next Day: ${campaignState.day}`,
+            `Spawn Formation: ${campaignState.spawnFormation || "line"}`,
+            `Top Performers:`,
+            ...topLines,
+            hall ? `Hall Leader: ${hall.name} [${hall.rank}] Kills ${hall.kills}` : "Hall Leader: none",
+            "",
+            "ENTER: next battle | H: rest+recruit then next | F: toggle formation | C: reset campaign",
+          ].join("\n");
+
+          this.reportPanel.setVisible(true);
+          this.reportText.setText(text);
+          this.reportText.setVisible(true);
+          this.log("Report saved to campaign state (localStorage).");
+        }
+
+        emptyCounts() {
+          return {
+            red: { active: 0, fleeing: 0, fled: 0, dead: 0 },
+            blue: { active: 0, fleeing: 0, fled: 0, dead: 0 },
+          };
+        }
+
+        collectCounts() {
+          const out = this.emptyCounts();
+          for (const team of ["red", "blue"]) {
+            for (const id of this.teamIndex[team]) {
+              const u = this.units[id];
+              if (!u) continue;
+              if (u.status === "active") out[team].active += 1;
+              if (u.status === "fleeing") out[team].fleeing += 1;
+              if (u.status === "fled") out[team].fled += 1;
+              if (u.status === "dead") out[team].dead += 1;
+            }
+          }
+          return out;
+        }
+
+        updateHud() {
+          const c = this.counts;
+          const scenario = this.scenario;
+          const zoom = (this.worldCamera ? this.worldCamera.zoom : this.cameras.main.zoom).toFixed(2);
+          const phase = this.battleEnded ? "ended" : this.battleStarted ? (this.paused ? "paused" : "running") : "awaiting-start (B)";
+          const sim = this.battleStarted ? `${this.gameSpeed}x` : "--";
+          const seedLabel = this.deterministicMode ? this.seedTextValue : `${this.seedTextValue} (randomized)`;
+          const topLine =
+            `Day ${campaignState.day} | Battle ${campaignState.battleNumber} | ${scenario.name} (${scenario.year}) | ` +
+            `Territories ${campaignState.territories} | Formation ${campaignState.spawnFormation || "line"}`;
+          const secondLine =
+            `Red A/F/FD/D ${c.red.active}/${c.red.fleeing}/${c.red.fled}/${c.red.dead} | ` +
+            `Blue A/F/FD/D ${c.blue.active}/${c.blue.fleeing}/${c.blue.fled}/${c.blue.dead} | ` +
+            `Units ${this.unitIds.length} | Tick ${this.tick} | Phase ${phase} | Sim ${sim} @ ${this.simStepMs}ms | Zoom ${zoom}`;
+          const thirdLine = `Seed ${seedLabel} | Deterministic ${this.deterministicMode ? "ON" : "OFF"} | Roster P/E ${campaignState.playerRoster.length}/${campaignState.enemyRoster.length}`;
+
+          this.hud.setText(
+            `${topLine}\n${secondLine}\n${thirdLine}`
+          );
+          const controls =
+            "B begin | Space pause/resume | . single-step (paused) | 1/2/3 speed | R retry seed | N reseed+retry | M overworld | Left-click soldier";
+          this.commandText.setText(controls);
+          this.updateTrackedPanel();
+        }
+
+        log(text) {
+          this.logLines.push(text);
+          if (this.logLines.length > this.maxLogLines) this.logLines.shift();
+          this.logText.setText(this.logLines.join("\n"));
+        }
+      }
+
+      class OverworldScene extends Phaser.Scene {
+        constructor() {
+          super(SCENE_OVERWORLD);
+          this.selectedScenarioIndex = 0;
+        }
+
+        init(data) {
+          this.launchData = data || {};
+        }
+
+        create() {
+          const startIndex = Number.isFinite(this.launchData.selectedScenarioIndex) ? this.launchData.selectedScenarioIndex : campaignState.scenarioIndex;
+          this.selectedScenarioIndex = ((startIndex % SCENARIOS.length) + SCENARIOS.length) % SCENARIOS.length;
+          if (!campaignState.currentSeed) campaignState.currentSeed = randomSeed();
+          if (typeof campaignState.deterministicMode !== "boolean") campaignState.deterministicMode = true;
+          saveCampaign(campaignState);
+          window.campaignState = campaignState;
+
+          this.createBackground();
+          this.createUi();
+          this.createMap();
+          this.configureInput();
+          this.refresh();
+        }
+
+        createBackground() {
+          const g = this.add.graphics();
+          g.fillGradientStyle(0x1a2322, 0x1a2322, 0x222a34, 0x222a34, 1, 1, 1, 1);
+          g.fillRect(0, 0, this.scale.width, this.scale.height);
+          g.lineStyle(1, 0x34505a, 0.2);
+          for (let x = 0; x <= this.scale.width; x += 90) g.lineBetween(x, 0, x, this.scale.height);
+          for (let y = 0; y <= this.scale.height; y += 90) g.lineBetween(0, y, this.scale.width, y);
+        }
+
+        createUi() {
+          const leftWrap = clamp(Math.floor(this.scale.width * 0.3), 360, 680);
+          this.titleText = this.add.text(20, 16, "Campaign Overworld", { fontSize: "28px", color: "#ffe5a4", fontStyle: "bold" });
+          this.infoText = this.add.text(20, 58, "", { fontSize: "15px", color: "#e6edf5", lineSpacing: 4, wordWrap: { width: leftWrap } });
+          this.scenarioText = this.add.text(20, 148, "", { fontSize: "16px", color: "#d8ecff", lineSpacing: 5, wordWrap: { width: leftWrap } });
+          this.sagaTitle = this.add.text(20, this.scale.height - 228, "Recent Saga", { fontSize: "17px", color: "#ffc776", fontStyle: "bold" });
+          this.sagaText = this.add.text(20, this.scale.height - 202, "", {
+            fontSize: "13px",
+            color: "#f3e6c8",
+            lineSpacing: 3,
+            wordWrap: { width: leftWrap + 40 },
+          });
+          this.controlsText = this.add.text(20, this.scale.height - 36, "", {
+            fontSize: "13px",
+            color: "#f4dca4",
+            wordWrap: { width: Math.max(220, this.scale.width - 360) },
+          });
+
+          this.launchButton = this.add
+            .rectangle(this.scale.width - 170, this.scale.height - 36, 300, 36, 0x2d6b46, 0.96)
+            .setStrokeStyle(2, 0xb9e8c3, 1)
+            .setInteractive({ useHandCursor: true })
+            .setDepth(20);
+          this.launchButtonText = this.add
+            .text(this.launchButton.x, this.launchButton.y, "Launch Battle", { fontSize: "16px", color: "#f3ffe6", fontStyle: "bold" })
+            .setOrigin(0.5, 0.5)
+            .setDepth(21);
+
+          this.launchButton.on("pointerdown", () => {
+            this.launchBattle(false);
+          });
+        }
+
+        createMap() {
+          this.mapGraphics = this.add.graphics();
+          this.mapRect = {
+            x: Math.max(520, Math.floor(this.scale.width * 0.33)),
+            y: 86,
+            w: Math.max(360, this.scale.width - Math.max(520, Math.floor(this.scale.width * 0.33)) - 28),
+            h: Math.max(420, this.scale.height - 176),
+          };
+
+          const mapNx = {
+            lindisfarne_793: { x: 0.80, y: 0.58 },
+            stirling_bridge_1297: { x: 0.69, y: 0.38 },
+            coastal_reavers_820: { x: 0.84, y: 0.77 },
+          };
+
+          this.nodePositions = SCENARIOS.map((scenario) => {
+            const p = mapNx[scenario.id] || { x: 0.75, y: 0.6 };
+            return {
+              x: this.mapRect.x + p.x * this.mapRect.w,
+              y: this.mapRect.y + p.y * this.mapRect.h,
+            };
+          });
+          this.nodeLabels = this.nodePositions.map((p, i) =>
+            this.add
+              .text(p.x, p.y + 30, SCENARIOS[i].name, { fontSize: "13px", color: "#d1dcea" })
+              .setOrigin(0.5, 0)
+          );
+
+          this.lastNodeClickMs = -9999;
+          this.lastNodeIndex = -1;
+
+          this.input.on("pointerdown", (pointer) => {
+            if (this.launchButton && this.launchButton.getBounds().contains(pointer.x, pointer.y)) return;
+            let best = -1;
+            let bestDist = Number.POSITIVE_INFINITY;
+            for (let i = 0; i < this.nodePositions.length; i += 1) {
+              const p = this.nodePositions[i];
+              const dx = pointer.x - p.x;
+              const dy = pointer.y - p.y;
+              const d = dx * dx + dy * dy;
+              if (d < bestDist && d <= 44 * 44) {
+                best = i;
+                bestDist = d;
+              }
+            }
+            if (best >= 0) {
+              const isDouble = best === this.lastNodeIndex && this.time.now - this.lastNodeClickMs < 320;
+              this.selectedScenarioIndex = best;
+              this.lastNodeIndex = best;
+              this.lastNodeClickMs = this.time.now;
+              this.refresh();
+              if (isDouble) this.launchBattle(false);
+            }
+          });
+        }
+
+        configureInput() {
+          this.keys = this.input.keyboard.addKeys({
+            left: Phaser.Input.Keyboard.KeyCodes.LEFT,
+            right: Phaser.Input.Keyboard.KeyCodes.RIGHT,
+            launch: Phaser.Input.Keyboard.KeyCodes.B,
+            enter: Phaser.Input.Keyboard.KeyCodes.ENTER,
+            camp: Phaser.Input.Keyboard.KeyCodes.H,
+            formation: Phaser.Input.Keyboard.KeyCodes.F,
+            reset: Phaser.Input.Keyboard.KeyCodes.C,
+            newSeed: Phaser.Input.Keyboard.KeyCodes.N,
+            toggleDet: Phaser.Input.Keyboard.KeyCodes.D,
+          });
+        }
+
+        launchBattle(forceNewSeed) {
+          const deterministic = campaignState.deterministicMode !== false;
+          const seed = !deterministic || forceNewSeed ? randomSeed() : normalizeSeed(campaignState.currentSeed || randomSeed());
+          campaignState.scenarioIndex = this.selectedScenarioIndex;
+          campaignState.currentSeed = seed;
+          saveCampaign(campaignState);
+          window.campaignState = campaignState;
+          this.scene.start(SCENE_BATTLE, {
+            scenarioIndex: this.selectedScenarioIndex,
+            seed,
+            deterministicMode: deterministic,
+            preBattleCampaign: deepClone(campaignState),
+          });
+        }
+
+        refresh() {
+          const scenario = SCENARIOS[this.selectedScenarioIndex];
+          campaignState.scenarioIndex = this.selectedScenarioIndex;
+          saveCampaign(campaignState);
+          window.campaignState = campaignState;
+
+          const leader = campaignState.hallOfFame && campaignState.hallOfFame[0] ? campaignState.hallOfFame[0] : null;
+          const det = campaignState.deterministicMode !== false;
+
+          this.infoText.setText(
+            `Day ${campaignState.day} | Battle ${campaignState.battleNumber} | Territories ${campaignState.territories} | Formation ${campaignState.spawnFormation}\n` +
+              `Roster P/E ${campaignState.playerRoster.length}/${campaignState.enemyRoster.length} | Deterministic ${det ? "ON" : "OFF"} | Seed ${campaignState.currentSeed}`
+          );
+          this.scenarioText.setText(
+            `Selected Scenario: ${scenario.name} (${scenario.year})\n` +
+              `Deploy P/E ${scenario.playerDeploy}/${scenario.enemyDeploy} | Territory reward +${scenario.territoryReward}\n` +
+              (leader ? `Hall Leader: ${leader.name} [${leader.rank}] Kills ${leader.kills}` : "Hall Leader: none")
+          );
+          const sagaLines = (campaignState.saga || []).slice(-5);
+          this.sagaText.setText(sagaLines.join("\n"));
+          this.controlsText.setText(
+            "LEFT/RIGHT or click node: select scenario | Double-click node or click Launch Battle | B/ENTER launch | H rest+recruit | F formation | D deterministic | N new seed | C reset"
+          );
+
+          this.mapGraphics.clear();
+          this.mapGraphics.fillStyle(0x5fb4de, 0.98);
+          this.mapGraphics.fillRoundedRect(this.mapRect.x, this.mapRect.y, this.mapRect.w, this.mapRect.h, 10);
+          this.mapGraphics.lineStyle(2, 0x294a60, 1);
+          this.mapGraphics.strokeRoundedRect(this.mapRect.x, this.mapRect.y, this.mapRect.w, this.mapRect.h, 10);
+
+          const mapPoint = (nx, ny) => ({
+            x: this.mapRect.x + nx * this.mapRect.w,
+            y: this.mapRect.y + ny * this.mapRect.h,
+          });
+
+          const drawPolygon = (points, fillColor, strokeColor) => {
+            if (!Array.isArray(points) || points.length < 3) return;
+            this.mapGraphics.fillStyle(fillColor, 1);
+            this.mapGraphics.lineStyle(2, strokeColor, 1);
+            this.mapGraphics.beginPath();
+            const p0 = mapPoint(points[0][0], points[0][1]);
+            this.mapGraphics.moveTo(p0.x, p0.y);
+            for (let i = 1; i < points.length; i += 1) {
+              const p = mapPoint(points[i][0], points[i][1]);
+              this.mapGraphics.lineTo(p.x, p.y);
+            }
+            this.mapGraphics.closePath();
+            this.mapGraphics.fillPath();
+            this.mapGraphics.strokePath();
+          };
+
+          const greatBritain = [
+            [0.62, 0.03],
+            [0.56, 0.06],
+            [0.50, 0.11],
+            [0.47, 0.18],
+            [0.47, 0.26],
+            [0.50, 0.33],
+            [0.55, 0.39],
+            [0.54, 0.45],
+            [0.49, 0.52],
+            [0.46, 0.58],
+            [0.44, 0.65],
+            [0.47, 0.73],
+            [0.54, 0.80],
+            [0.60, 0.87],
+            [0.64, 0.95],
+            [0.70, 0.93],
+            [0.74, 0.86],
+            [0.73, 0.78],
+            [0.76, 0.70],
+            [0.83, 0.65],
+            [0.86, 0.58],
+            [0.85, 0.50],
+            [0.81, 0.43],
+            [0.78, 0.35],
+            [0.80, 0.27],
+            [0.77, 0.19],
+            [0.72, 0.11],
+            [0.67, 0.06],
+          ];
+          const ireland = [
+            [0.27, 0.22],
+            [0.22, 0.28],
+            [0.18, 0.35],
+            [0.18, 0.44],
+            [0.21, 0.52],
+            [0.25, 0.60],
+            [0.30, 0.68],
+            [0.36, 0.73],
+            [0.41, 0.69],
+            [0.42, 0.61],
+            [0.41, 0.53],
+            [0.39, 0.45],
+            [0.37, 0.36],
+            [0.34, 0.29],
+            [0.30, 0.24],
+          ];
+          const wales = [
+            [0.57, 0.67],
+            [0.54, 0.69],
+            [0.53, 0.74],
+            [0.56, 0.78],
+            [0.59, 0.76],
+            [0.60, 0.71],
+          ];
+
+          drawPolygon(greatBritain, 0xe8d68f, 0x785a2c);
+          drawPolygon(ireland, 0xb7c7b8, 0x4f6250);
+          drawPolygon(wales, 0xd3b382, 0x785a2c);
+
+          this.mapGraphics.fillStyle(0xe8d68f, 1);
+          const orkney = mapPoint(0.70, 0.12);
+          const shetland = mapPoint(0.72, 0.05);
+          const isleMan = mapPoint(0.48, 0.63);
+          this.mapGraphics.fillCircle(orkney.x, orkney.y, 7);
+          this.mapGraphics.fillCircle(shetland.x, shetland.y, 5);
+          this.mapGraphics.fillCircle(isleMan.x, isleMan.y, 6);
+
+          this.mapGraphics.lineStyle(2, 0xffffff, 0.35);
+          for (let i = 0; i < this.nodePositions.length - 1; i += 1) {
+            const a = this.nodePositions[i];
+            const b = this.nodePositions[i + 1];
+            this.mapGraphics.lineBetween(a.x, a.y, b.x, b.y);
+          }
+
+          this.mapGraphics.lineStyle(0, 0, 0);
+          this.mapGraphics.fillStyle(0x0a3653, 0.85);
+          const titleBoxY = this.mapRect.y + 10;
+          this.mapGraphics.fillRoundedRect(this.mapRect.x + 10, titleBoxY, 190, 34, 6);
+          if (!this.mapTitleText) {
+            this.mapTitleText = this.add.text(this.mapRect.x + 22, titleBoxY + 7, "British Isles Theater", {
+              fontSize: "16px",
+              color: "#dbf0ff",
+              fontStyle: "bold",
+            });
+          } else {
+            this.mapTitleText.setPosition(this.mapRect.x + 22, titleBoxY + 7);
+          }
+
+          for (let i = 0; i < this.nodePositions.length; i += 1) {
+            const p = this.nodePositions[i];
+            const active = i === this.selectedScenarioIndex;
+            const owned = i < Math.min(campaignState.territories, this.nodePositions.length);
+            const fill = active ? 0xffcc74 : owned ? 0x77b7e1 : 0x596474;
+            const stroke = active ? 0xfff2c0 : 0x0d1118;
+            this.mapGraphics.fillStyle(fill, 1);
+            this.mapGraphics.fillCircle(p.x, p.y, active ? 22 : 18);
+            this.mapGraphics.lineStyle(active ? 3 : 2, stroke, 1);
+            this.mapGraphics.strokeCircle(p.x, p.y, active ? 22 : 18);
+            if (this.nodeLabels && this.nodeLabels[i]) this.nodeLabels[i].setColor(active ? "#ffe9b8" : "#d1dcea");
+          }
+
+          if (this.launchButtonText) this.launchButtonText.setText(`Launch ${scenario.name}`);
+        }
+
+        update() {
+          if (!this.keys) return;
+          if (Phaser.Input.Keyboard.JustDown(this.keys.left)) {
+            this.selectedScenarioIndex = (this.selectedScenarioIndex - 1 + SCENARIOS.length) % SCENARIOS.length;
+            this.refresh();
+          }
+          if (Phaser.Input.Keyboard.JustDown(this.keys.right)) {
+            this.selectedScenarioIndex = (this.selectedScenarioIndex + 1) % SCENARIOS.length;
+            this.refresh();
+          }
+          if (Phaser.Input.Keyboard.JustDown(this.keys.launch) || Phaser.Input.Keyboard.JustDown(this.keys.enter)) this.launchBattle(false);
+          if (Phaser.Input.Keyboard.JustDown(this.keys.camp)) {
+            const result = restAndRecruit(campaignState);
+            campaignState.saga.push(`Day ${campaignState.day}: camp restored ${result.recovered} HP and recruited ${result.recruits}.`);
+            if (campaignState.saga.length > 40) campaignState.saga.splice(0, campaignState.saga.length - 40);
+            saveCampaign(campaignState);
+            window.campaignState = campaignState;
+            this.refresh();
+          }
+          if (Phaser.Input.Keyboard.JustDown(this.keys.formation)) {
+            campaignState.spawnFormation = campaignState.spawnFormation === "line" ? "staggered" : "line";
+            saveCampaign(campaignState);
+            window.campaignState = campaignState;
+            this.refresh();
+          }
+          if (Phaser.Input.Keyboard.JustDown(this.keys.toggleDet)) {
+            campaignState.deterministicMode = campaignState.deterministicMode === false;
+            saveCampaign(campaignState);
+            window.campaignState = campaignState;
+            this.refresh();
+          }
+          if (Phaser.Input.Keyboard.JustDown(this.keys.newSeed)) {
+            campaignState.currentSeed = randomSeed();
+            saveCampaign(campaignState);
+            window.campaignState = campaignState;
+            this.refresh();
+          }
+          if (Phaser.Input.Keyboard.JustDown(this.keys.reset)) {
+            campaignState = defaultCampaign();
+            window.campaignState = campaignState;
+            saveCampaign(campaignState);
+            this.selectedScenarioIndex = campaignState.scenarioIndex;
+            this.refresh();
+          }
+        }
+      }
+
+      class ReportScene extends Phaser.Scene {
+        constructor() {
+          super(SCENE_REPORT);
+        }
+
+        init(data) {
+          this.dataIn = data || {};
+        }
+
+        create() {
+          this.report = this.dataIn.report || campaignState.lastReport || null;
+          const scenarioRaw = Number.isFinite(this.dataIn.scenarioIndex) ? this.dataIn.scenarioIndex : campaignState.scenarioIndex;
+          this.scenarioIndex = ((scenarioRaw % SCENARIOS.length) + SCENARIOS.length) % SCENARIOS.length;
+          this.seedTextValue = normalizeSeed(this.dataIn.seed || campaignState.currentSeed || randomSeed());
+          this.deterministicMode = this.dataIn.deterministicMode !== undefined ? !!this.dataIn.deterministicMode : campaignState.deterministicMode !== false;
+          this.preBattleCampaign = this.dataIn.preBattleCampaign ? normalizeCampaign(deepClone(this.dataIn.preBattleCampaign)) : null;
+
+          const g = this.add.graphics();
+          g.fillStyle(0x111217, 1);
+          g.fillRect(0, 0, this.scale.width, this.scale.height);
+          g.fillStyle(0x1d222f, 0.95);
+          g.fillRoundedRect(24, 24, this.scale.width - 48, this.scale.height - 96, 12);
+          g.lineStyle(2, 0x364458, 1);
+          g.strokeRoundedRect(24, 24, this.scale.width - 48, this.scale.height - 96, 12);
+
+          this.titleText = this.add.text(44, 40, "Battle Report", { fontSize: "30px", color: "#ffe5a4", fontStyle: "bold" });
+          this.reportText = this.add.text(44, 88, "", {
+            fontSize: "15px",
+            color: "#f3eac8",
+            lineSpacing: 4,
+            wordWrap: { width: this.scale.width - 88 },
+          });
+          this.controlsText = this.add.text(44, this.scale.height - 56, "", {
+            fontSize: "14px",
+            color: "#f4dca4",
+            wordWrap: { width: this.scale.width - 88 },
+          });
+
+          this.keys = this.input.keyboard.addKeys({
+            enter: Phaser.Input.Keyboard.KeyCodes.ENTER,
+            camp: Phaser.Input.Keyboard.KeyCodes.H,
+            formation: Phaser.Input.Keyboard.KeyCodes.F,
+            reset: Phaser.Input.Keyboard.KeyCodes.C,
+            retry: Phaser.Input.Keyboard.KeyCodes.R,
+            reseed: Phaser.Input.Keyboard.KeyCodes.N,
+            map: Phaser.Input.Keyboard.KeyCodes.M,
+          });
+
+          this.refresh();
+        }
+
+        refresh() {
+          const report = this.report;
+          if (!report) {
+            this.reportText.setText("No report data found.");
+            this.controlsText.setText("M/ENTER: return to overworld");
+            return;
+          }
+
+          const topLines = report.top.slice(0, 5).map((p, i) => `${i + 1}. ${p.name} (${p.type}) - ${p.battleKills} kills, +${p.battleXp} xp`);
+          const chronology = (report.chronology || []).slice(-10);
+          const text = [
+            `${report.battleId} | Day ${report.day} | ${report.scenarioName} (${report.scenarioYear})`,
+            `Winner: ${report.winnerSide} | Seed: ${report.seed} | Deterministic: ${report.deterministicMode ? "ON" : "OFF"} | Ticks: ${report.totalTicks}`,
+            `Casualties P/E: ${report.casualties.player}/${report.casualties.enemy} | Fled P/E: ${report.fled.player}/${report.fled.enemy} | Survivors P/E: ${report.survivors.player}/${report.survivors.enemy}`,
+            `Territories now: ${campaignState.territories} | Formation: ${campaignState.spawnFormation}`,
+            report.nemesisDuel ? `Nemesis duel: ${report.nemesisDuel}` : "Nemesis duel: none this battle",
+            "",
+            "Top Performers:",
+            ...topLines,
+            "",
+            "Chronicle:",
+            ...(chronology.length > 0 ? chronology : ["No chronicle events captured."]),
+          ].join("\n");
+
+          this.reportText.setText(text);
+          this.controlsText.setText(
+            "ENTER/M overworld next scenario | H rest+recruit then next | F toggle formation | R retry same seed | N retry with new seed | C reset campaign"
+          );
+        }
+
+        goOverworld(nextScenario) {
+          campaignState.scenarioIndex = nextScenario;
+          saveCampaign(campaignState);
+          window.campaignState = campaignState;
+          this.scene.start(SCENE_OVERWORLD, { selectedScenarioIndex: nextScenario });
+        }
+
+        retryBattle(newSeed) {
+          const restored = this.preBattleCampaign ? normalizeCampaign(deepClone(this.preBattleCampaign)) : normalizeCampaign(deepClone(campaignState));
+          restored.scenarioIndex = this.scenarioIndex;
+          restored.currentSeed = newSeed ? randomSeed() : this.seedTextValue;
+          restored.deterministicMode = this.deterministicMode;
+          campaignState = restored;
+          window.campaignState = campaignState;
+          saveCampaign(campaignState);
+          this.scene.start(SCENE_BATTLE, {
+            scenarioIndex: this.scenarioIndex,
+            seed: restored.currentSeed,
+            deterministicMode: restored.deterministicMode,
+            preBattleCampaign: deepClone(restored),
+          });
+        }
+
+        update() {
+          if (!this.keys) return;
+          if (Phaser.Input.Keyboard.JustDown(this.keys.enter) || Phaser.Input.Keyboard.JustDown(this.keys.map)) {
+            const nextScenario = (this.scenarioIndex + 1) % SCENARIOS.length;
+            this.goOverworld(nextScenario);
+          }
+          if (Phaser.Input.Keyboard.JustDown(this.keys.camp)) {
+            const result = restAndRecruit(campaignState);
+            campaignState.saga.push(`Day ${campaignState.day}: camp restored ${result.recovered} HP and recruited ${result.recruits}.`);
+            if (campaignState.saga.length > 40) campaignState.saga.splice(0, campaignState.saga.length - 40);
+            const nextScenario = (this.scenarioIndex + 1) % SCENARIOS.length;
+            this.goOverworld(nextScenario);
+          }
+          if (Phaser.Input.Keyboard.JustDown(this.keys.formation)) {
+            campaignState.spawnFormation = campaignState.spawnFormation === "line" ? "staggered" : "line";
+            saveCampaign(campaignState);
+            window.campaignState = campaignState;
+            this.refresh();
+          }
+          if (Phaser.Input.Keyboard.JustDown(this.keys.retry)) this.retryBattle(false);
+          if (Phaser.Input.Keyboard.JustDown(this.keys.reseed)) this.retryBattle(true);
+          if (Phaser.Input.Keyboard.JustDown(this.keys.reset)) {
+            campaignState = defaultCampaign();
+            window.campaignState = campaignState;
+            saveCampaign(campaignState);
+            this.scene.start(SCENE_OVERWORLD, { selectedScenarioIndex: campaignState.scenarioIndex });
+          }
+        }
+      }
+
+      const config = {
+        type: Phaser.AUTO,
+        parent: "game",
+        width: window.innerWidth,
+        height: window.innerHeight,
+        backgroundColor: "#12100c",
+        scene: [OverworldScene, BattleScene, ReportScene],
+      };
+
+      const game = new Phaser.Game(config);
+      window.addEventListener("resize", () => {
+        game.scale.resize(window.innerWidth, window.innerHeight);
+      });
+    </script>
+  </body>
+</html>
